@@ -1,23 +1,23 @@
 {
   "name": "ditherkit",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "scripts": {
     "dev": "cross-env MODE=dev vite build --watch",
     "build": "cross-env MODE=build vite build",
-    "ccx": "cross-env MODE=package vite build",
+    "ccx": "node scripts/package-ccx.mjs",
     "zip": "cross-env MODE=zip vite build",
     "preview": "vite preview",
     "ccx-install": "cross-env BOLT_ACTION=ccx-install vite",
     "ccx-uninstall": "cross-env BOLT_ACTION=ccx-uninstall vite",
     "hmr": "vite",
     "icons": "node scripts/make-icons.ts",
+    "test": "node --test \"test/**/*.test.*\"",
     "typecheck": "tsc --noEmit -p . && tsc --noEmit -p webview-ui",
     "harness": "pnpm --dir webview-ui harness"
   },
   "dependencies": {
-    "comlink": "^4.4.2",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "@andreihuyoa/dither-engine": "workspace:*"

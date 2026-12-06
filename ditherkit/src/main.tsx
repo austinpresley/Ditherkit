@@ -1,20 +1,46 @@
-import { useEffect } from "react";
-import { webviewInitHost } from "./webview-setup-host";
-import { setListeners } from "./api/photoshop";
+import { disposeNotifications, setListeners, setPanelVisible } from "./api/photoshop";
+import { uxp } from "./globals";
+import { mountWebview } from "./webview-setup-host";
 
-/**
- * The UXP side renders no UI of its own: it hosts the Workbench panel in a webview and forwards
- * Photoshop events and batch progress to it.
- */
-export const App = () => {
-  useEffect(() => {
-    webviewInitHost({ multi: false }).then(([panel]) => {
-      setListeners(
-        (event) => { Promise.resolve(panel.documentChanged(event)).catch(() => {}); },
-        (done, total) => { Promise.resolve(panel.batchProgress(done, total)).catch(() => {}); },
-      );
-    });
-    return () => setListeners(null, null);
-  }, []);
-  return null;
-};
+export function mountPanel(app: HTMLElement) {
+  const panel = mountWebview(app);
+  let visible = true;
+
+  // Photoshop reports repeated shows and hides as uxpcommand on the plugin document.
+  function onPanelCommand(event: Event) {
+    const { commandId } = event as Event & { commandId?: string };
+    if (commandId === "uxphidepanel" && visible) {
+      visible = false;
+      setPanelVisible(false);
+    }
+    if (commandId === "uxpshowpanel" && !visible) {
+      visible = true;
+      setPanelVisible(true);
+      panel.notify("documentChanged", "uxpshowpanel");
+    }
+  }
+
+  document.addEventListener("uxpcommand", onPanelCommand);
+  setPanelVisible(true);
+  setListeners(
+    (event) => panel.notify("documentChanged", event),
+    (done, total) => panel.notify("batchProgress", done, total),
+  );
+
+  let disposed = false;
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    window.removeEventListener("unload", dispose);
+    document.removeEventListener("uxpcommand", onPanelCommand);
+    setListeners(null, null);
+    setPanelVisible(false);
+    disposeNotifications();
+    panel.dispose();
+  }
+
+  window.addEventListener("unload", dispose);
+  uxp.entrypoints.setup({
+    plugin: { create() {}, destroy: dispose },
+  });
+}

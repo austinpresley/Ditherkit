@@ -13,7 +13,7 @@ So I'm rebuilding them. When a paid plugin does something I want, I study what i
 Click a plugin to see what it does and how to install it.
 
 <details>
-<summary><strong>Ditherkit</strong>: dithering, halftones and bitmap effects (v1.0.0)</summary>
+<summary><strong>Ditherkit</strong>: dithering, halftones and bitmap effects (v1.0.1)</summary>
 
 <br>
 
@@ -23,7 +23,7 @@ Click a plugin to see what it does and how to install it.
   <img src="docs/images/panel-light.png" width="300" alt="Ditherkit panel in the light theme, with an 8-color palette taken from the image">
 </p>
 
-Photoshop's built-in Bitmap mode takes a dozen steps, flattens your file, and gives you a handful of patterns. Ditherkit does it from one panel and keeps your layers intact. Pick a pattern, adjust it against the preview in the panel, and press Dither. The result goes into your document as a single undo step.
+Photoshop's built-in Bitmap mode takes a dozen steps, flattens your file, and gives you a handful of patterns. Pick a pattern in Ditherkit, adjust it against the preview, and press Dither. New layer is the default output and leaves the source layer intact.
 
 | | | | |
 | :-: | :-: | :-: | :-: |
@@ -52,9 +52,9 @@ Photoshop's built-in Bitmap mode takes a dozen steps, flattens your file, and gi
 
 #### Install
 
-Needs Photoshop 2024 (version 25) or newer.
+The fork requires Photoshop 26.11 or newer. Adobe fixed a crash when WebView panels change visibility in that version. [Adobe Photoshop changelog](https://developer.adobe.com/photoshop/uxp/ps_reference/changelog/#photoshop-2611-september-2025)
 
-1. Download `ditherkit-1.0.0.ccx` from the [latest release](https://github.com/andreihuyoa/rea-photoshop-plugins/releases/latest).
+1. Get the fork's 1.0.1 CCX or make it using the [build instructions](#building-from-source).
 2. Double-click it. Creative Cloud asks you to confirm installing a third-party plugin; accept.
 3. Restart Photoshop if it was open. The panel is under *Plugins › Ditherkit*.
 
@@ -65,9 +65,11 @@ If Creative Cloud won't install it, load it with UXP Developer Tools instead (se
 1. Select a layer, or switch the source to **Visible** to use everything you can see.
 2. Pick a pattern and color mode. The preview at the top updates as you go. Drag the line across it to compare with the original. Scroll over the preview to zoom, drag to move around, and click a spot to see it at 100%.
 3. Choose what the result should become with the arrow on the **Dither** button. The button shows your choice.
-4. Press **Dither** (or Enter). The result is written into the document as one step, so a single undo removes it.
+4. Press **Dither**. Layer, mask, and color-layer changes in the source document are grouped into one undo step. New document opens a separate document and PNG export writes a file.
 
-The document has to be RGB at 8 bits per channel; the document check converts it if it isn't. Ditherkit is developed on macOS. Windows hasn't been tested yet.
+Ditherkit works on RGB documents at 8 bits per channel. The document check can convert the current document in place. Diffusion previews approximate the final pattern because rendering a crop starts diffusion at the edge of that crop.
+
+Full-size Dither runs have a 32-megapixel source ceiling. Some settings reach the 512 MiB working memory budget earlier. Layer Mask preserves an existing pixel mask by declining the operation, and Stop rolls back the active batch.
 
 See the [changelog](ditherkit/CHANGELOG.md) for what changed in each version.
 
@@ -75,16 +77,16 @@ See the [changelog](ditherkit/CHANGELOG.md) for what changed in each version.
 
 ## Installing plugins
 
-Every plugin here is released as a `.ccx` file, Adobe's plugin package format. Download it from [Releases](https://github.com/andreihuyoa/rea-photoshop-plugins/releases), double-click it, and Creative Cloud installs it into Photoshop. To remove a plugin, open the Creative Cloud app and go to *Stock & Marketplace › Plugins › Manage plugins*.
+Creative Cloud installs Photoshop plugins from `.ccx` files. The original Ditherkit 1.0.0 package is available from [upstream Releases](https://github.com/andreihuyoa/rea-photoshop-plugins/releases/tag/ditherkit-v1.0.0). To remove a plugin, open Creative Cloud and go to *Stock & Marketplace › Plugins › Manage plugins*.
 
 ## Building from source
 
-You need Node.js 22.18 or newer, [pnpm](https://pnpm.io), and Adobe's UXP Developer Tools (install it from the Creative Cloud app).
+You need Node.js 22.18 or newer and pnpm. Install Adobe UXP Developer Tools from Creative Cloud if you want to load the build directly into Photoshop. [pnpm](https://pnpm.io)
 
 ```bash
-git clone https://github.com/andreihuyoa/rea-photoshop-plugins.git
+git clone https://github.com/austinpresley/rea-photoshop-plugins.git
 cd rea-photoshop-plugins
-pnpm install
+pnpm install --frozen-lockfile
 pnpm build
 ```
 
@@ -108,8 +110,8 @@ To make your own `.ccx`, run `pnpm --filter ditherkit ccx`. The file appears in 
 
 ```bash
 pnpm dev        # rebuild on change and reload the plugin in Photoshop
-pnpm harness    # run the Ditherkit panel in a browser against a fake Photoshop (localhost:5181)
-pnpm test       # engine tests
+pnpm harness    # open http://localhost:5181/harness.html to use the panel with a fake Photoshop
+pnpm test       # engine and plugin tests
 pnpm typecheck  # all packages
 ```
 

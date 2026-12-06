@@ -13,3 +13,13 @@ body,
   height: 100%;
   border: 0;
 }
+
+.bridge-status {
+  padding: 12px;
+  color: var(--uxp-host-text-color);
+  font-size: 13px;
+}
+
+.bridge-status button {
+  margin-top: 8px;
+}

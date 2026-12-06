@@ -1,7 +1,7 @@
 // A stand-in for the Photoshop side, for working on the panel in a normal browser (pnpm harness).
 // It runs the real engine on a generated image; Photoshop-only actions just report what they'd do.
 import { autoPalette, downscale, histogram, pngDataUrl, render, toHex, type Pixels } from "@andreihuyoa/dither-engine";
-import { activePalette, paletteHex, toEngine, type DitherSettings, type Output, type Source, type Viewport } from "../../../src/shared/settings";
+import { activePalette, outputRestriction, paletteHex, toEngine, type DitherSettings, type Source, type Viewport } from "../../../src/shared/settings";
 import type { DitherkitAPI, Status } from "../api-types";
 
 function sampleImage(w: number, h: number): Pixels {
@@ -31,10 +31,8 @@ const FIT = downscale(FULL, 560);
 const fitScale = FIT.width / FULL.width;
 const TILE = downscale(FULL, 120);
 
-let beforeKey = "";
 let autoKey = "";
 let auto: string[] = [];
-let stop = false;
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function palette(s: DitherSettings) {
@@ -55,13 +53,19 @@ const DEMOS: Record<string, object> = {
 };
 
 export function createMockApi(): DitherkitAPI {
-
+  let beforeKey = "";
+  let stop = false;
+  let revision = 0;
+  let source: Source = "layer";
+  const checkRevision = (expected?: number) => {
+    if (expected !== undefined && expected !== revision) throw new Error("The source changed. Refresh the preview and try again.");
+  };
   let prefs: string | null = null;
   const demo = new URL(location.href).searchParams.get("demo");
   if (demo && DEMOS[demo]) prefs = JSON.stringify(DEMOS[demo]);
   else try { prefs = localStorage.getItem("ditherkit.harness.prefs"); } catch { /* ignore */ }
   const status = (source: Source): Status => ({
-    hasDoc: true, docName: "sample.psd", layerName: source === "merged" ? "Visible" : "Photo", selectedCount: 3,
+    hasDoc: true, documentId: 1, docName: "sample.psd", layerName: source === "merged" ? "Visible" : "Photo", selectedCount: 3,
     summary: "RGB · 8-bit · sRGB", ready: true,
     checks: [
       { id: "layer", label: source === "merged" ? "Using all visible layers" : "Layer “Photo”", ok: true, fixable: false },
@@ -73,12 +77,14 @@ export function createMockApi(): DitherkitAPI {
   return {
     getStatus: async (source) => status(source),
     fixIssue: async () => { await delay(200); },
-    loadSource: async () => {
+    loadSource: async (kind) => {
       await delay(80);
       beforeKey = "";
-      return { name: "Photo", width: FULL.width, height: FULL.height, fitScale, histogram: histogram(FIT) };
+      source = kind;
+      return { name: kind === "merged" ? "Visible" : "Photo", width: FULL.width, height: FULL.height, fitScale, histogram: histogram(FIT), revision: ++revision };
     },
-    renderPreview: async (s, vp: Viewport) => {
+    renderPreview: async (s, vp: Viewport, expected) => {
+      checkRevision(expected);
       const t = performance.now();
       const { all, active } = palette(s);
       let image: Pixels = FIT, scale = fitScale, x0 = 0, y0 = 0, key = "fit";
@@ -103,7 +109,8 @@ export function createMockApi(): DitherkitAPI {
       return { url: pngDataUrl(out), width: out.width, height: out.height, palette: all, ms: Math.round(performance.now() - t), beforeUrl, view };
     },
     resetPreviewCache: async () => { beforeKey = ""; },
-    renderTiles: async (s, ids) => {
+    renderTiles: async (s, ids, expected) => {
+      checkRevision(expected);
       const { active } = palette(s);
       const w = 72, h = 48, x0 = Math.round((TILE.width - w) / 2), y0 = Math.round((TILE.height - h) / 2);
       const data = new Uint8Array(w * h * 4);
@@ -111,13 +118,19 @@ export function createMockApi(): DitherkitAPI {
       const tile: Pixels = { data, width: w, height: h, components: 4 };
       return ids.map((id) => ({ id, url: pngDataUrl(render(tile, toEngine({ ...s, algorithm: id, pixelSize: Math.min(2, s.pixelSize) }, active, 0.25, { x: 0, y: 0 }))) }));
     },
-    applyDither: async (s, output: Output) => {
+    applyDither: async (s, output, expected) => {
+      checkRevision(expected);
+      const restriction = outputRestriction(source, output);
+      if (restriction) throw new Error(restriction);
       const t = performance.now();
       render(FULL, toEngine(s, palette(s).active, 1, { x: 0, y: 0 }));
       await delay(150);
       return { message: `Would apply as: ${output}.`, ms: Math.round(performance.now() - t) };
     },
-    ditherSelected: async (s) => {
+    ditherSelected: async (s, output, expected) => {
+      checkRevision(expected);
+      const restriction = outputRestriction(source, output, true);
+      if (restriction) throw new Error(restriction);
       stop = false;
       for (let i = 1; i <= 3 && !stop; i++) {
         render(FIT, toEngine(s, palette(s).active, 1, { x: 0, y: 0 }));

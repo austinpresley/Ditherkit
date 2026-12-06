@@ -1,6 +1,24 @@
 import * as photoshop from "./photoshop";
-import * as uxpLib from "./uxp";
+import { getColorScheme } from "./uxp";
+import type { DitherkitAPI } from "../../webview-ui/src/api-types";
 
-// Everything exported here is callable from the panel (webview) through Comlink.
-export const api = { ...uxpLib, ...photoshop };
-export type API = typeof api;
+export const api = {
+  getStatus: photoshop.getStatus,
+  fixIssue: photoshop.fixIssue,
+  loadSource: photoshop.loadSource,
+  renderPreview: photoshop.renderPreview,
+  resetPreviewCache: photoshop.resetPreviewCache,
+  renderTiles: photoshop.renderTiles,
+  applyDither: photoshop.applyDither,
+  ditherSelected: photoshop.ditherSelected,
+  stopBatch: photoshop.stopBatch,
+  importPaletteFile: photoshop.importPaletteFile,
+  importPaletteFromImage: photoshop.importPaletteFromImage,
+  exportPaletteFile: photoshop.exportPaletteFile,
+  exportPresetsFile: photoshop.exportPresetsFile,
+  importPresetsFile: photoshop.importPresetsFile,
+  getSwatchColors: photoshop.getSwatchColors,
+  loadPrefs: photoshop.loadPrefs,
+  savePrefs: photoshop.savePrefs,
+  getColorScheme,
+} satisfies DitherkitAPI;

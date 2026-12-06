@@ -1,164 +1,152 @@
-// Ditherkit's Photoshop side. Every exported function is callable from the panel (webview) through
-// Bolt UXP's Comlink bridge, so arguments and results are plain data. Pixels never cross the bridge:
-// the panel gets small PNG data URLs and numbers.
+// Panel-facing Photoshop API. Only plain data and bounded preview URLs cross the bridge.
 import {
-  algorithmInfo, autoPalette, downscale, histogram, outputColors, parsePaletteFile, pngDataUrl, render,
-  separate, toGpl, toHex, parseHex, extractPalette, prepare, DEFAULTS,
-  type Pixels, type RGB,
+  ALGORITHMS, DEFAULTS, algorithmInfo, autoPalette, extractPalette, histogram, outputColors, parseHex,
+  parsePaletteFile, pngDataUrl, prepare, render, renderAsync, toGpl, toHex,
+  type Pixels, type RenderOptions, type RGB,
 } from "@andreihuyoa/dither-engine";
 import { photoshop, uxp } from "../globals";
+import { activePalette, MAX_AUTO_COLORS, MAX_PALETTE_COLORS, normalizeSettings, paletteHex, toEngine, type DitherSettings, type Output, type Source, type Viewport } from "../shared/settings";
 import {
-  activePalette, paletteHex, toEngine,
-  type DitherSettings, type Output, type Source, type Viewport,
-} from "../shared/settings";
+  activeDoc, Cancelled, checkCancel, historyId, layerList, mutate, OwnedDocuments, previewJob, readModal,
+  report, requireDocument, selectedIds, StageLog, validateRgb8, withHistory, writeModal,
+  type Document, type Layer,
+} from "./photoshop-host";
+import {
+  alignToPixelGrid, area, equalBounds, height, integerBounds, intersect,
+  PREVIEW_MAX, PREVIEW_URL_BUDGET, preflightFull, previewRoi, readPixels, sample, sampleScale, scaledSize, validBounds, width,
+  type Bounds, type PixelRead, type PixelTarget, type Size,
+} from "./photoshop-imaging";
+import { ensureNoUserMask, restoreDocument, validateOutput, writeDocument, writeLayerOutput } from "./photoshop-output";
 
-const { app, core, imaging, action, constants } = photoshop;
-const PREVIEW_MAX = 560; // fit preview, longest side (2× the stage for sharp screens)
+const { app, action, constants } = photoshop;
+type Listener = (event: string) => void;
+type ProgressListener = (done: number, total: number) => void;
+type CheckCancel = () => void;
 
-// ---------------------------------------------------------------- state
-
-interface Bounds { left: number; top: number; right: number; bottom: number }
-
-interface SourceState {
-  docId: number;
-  layerId: number | null;
-  name: string;
+interface SourceTarget extends PixelTarget {
   bounds: Bounds;
+  canvas: Bounds;
   resolution: number;
-  profile: string;
+  profileName: string;
+}
+interface SourceState {
+  target: SourceTarget;
+  revision: number;
+  selection: string;
   fit: Pixels;
+  fullFit: PixelRead | null;
   fitScale: number;
-  /** Identifies the region last sent as the "before" image, so it's only re-encoded when it changes. */
-  beforeKey: string;
-  tiles: Pixels;
-  tilesScale: number;
-  autoKey: string;
+  autoKey?: string;
   auto: string[] | null;
-  full: Pixels | null;
+  roi?: { key: string; pixels: Pixels };
+  before?: { key: string; url: string };
 }
 
 let src: SourceState | null = null;
-let batchStop = false;
-
-type Listener = (event: string) => void;
+let visible = true;
+let sourceVersion = 0;
+let previewVersion = 0;
 let changeListener: Listener | null = null;
+let progressListener: ProgressListener | null = null;
+let batch: { stopped: boolean } | null = null;
+let loading: { key: string; promise: Promise<SourceInfo> } | null = null;
 
-let progressListener: ((done: number, total: number) => void) | null = null;
-
-/** Called by the host page with functions that forward document changes and batch progress to the panel. */
-export const setListeners = (onChange: Listener | null, onProgress: ((done: number, total: number) => void) | null): void => {
+export const setListeners = (onChange: Listener | null, onProgress: ProgressListener | null): void => {
   changeListener = onChange;
   progressListener = onProgress;
 };
 
-async function selectLayer(id: number): Promise<void> {
-  await action.batchPlay([{ _obj: "select", _target: [{ _ref: "layer", _id: id }], makeVisible: false }], {});
+function invalidate(): void {
+  src = null;
+  loading = null;
+  sourceVersion++;
+  previewVersion++;
 }
 
-let notifying = false;
-const EVENTS = ["select", "make", "delete", "set", "open", "close", "convertMode", "imageSize", "canvasSize", "historyStateChanged"];
-/** Events that arrive while (or just after) Ditherkit itself edits the document are its own, not the user's. */
-let ownEditUntil = 0;
-let ownEdits = 0;
+function changed(event: string): void {
+  invalidate();
+  if (visible) changeListener?.(event);
+}
 
+export function setPanelVisible(panelVisible: boolean): void {
+  if (visible === panelVisible) return;
+  visible = panelVisible;
+  if (!visible) invalidate();
+}
+
+let notifications: { listener: Listener; ready: Promise<void> } | null = null;
+const EVENTS = ["select", "make", "delete", "set", "open", "close", "convertMode", "imageSize", "canvasSize", "historyStateChanged"];
 function ensureNotifications(): void {
-  if (notifying) return;
-  notifying = true;
-  action.addNotificationListener(EVENTS, (event: string) => {
-    if (ownEdits > 0 || Date.now() < ownEditUntil) return;
-    changeListener?.(event);
+  if (notifications) return;
+  const listener: Listener = (event) => {
+    if (notifications?.listener === listener) changed(event);
+  };
+  const subscription = { listener, ready: action.addNotificationListener(EVENTS, listener) };
+  notifications = subscription;
+  void subscription.ready.catch(() => {
+    if (notifications === subscription) notifications = null;
   });
 }
 
-// ---------------------------------------------------------------- diagnostics
-
-// A step-by-step record of the last save, written to ditherkit-debug.log in the plugin's data folder
-// (~/Library/Application Support/Adobe/UXP/PluginsStorage/PHSP/<version>/Developer/<id>/PluginData on macOS).
-const trace: string[] = [];
-function log(message: string): void {
-  trace.push(`${new Date().toISOString().slice(11, 23)} ${message}`);
-}
-function layerList(doc: any): string {
-  const walk = (layers: any[], depth: number): string[] =>
-    layers.flatMap((l) => [`${"  ".repeat(depth)}${l.name} [${l.kind}${l.visible === false ? ", hidden" : ""}]`, ...(l.layers ? walk(l.layers, depth + 1) : [])]);
-  try { return walk(doc.layers, 1).join("\n"); } catch (e: any) { return `  (couldn't list layers: ${e?.message ?? e})`; }
-}
-async function flushLog(): Promise<void> {
-  try {
-    const folder = await uxp.storage.localFileSystem.getDataFolder();
-    const file = await folder.createFile("ditherkit-debug.log", { overwrite: true });
-    await file.write(trace.join("\n") + "\n", { format: uxp.storage.formats.utf8 });
-  } catch { /* diagnostics must never break saving */ }
-}
-
-// ---------------------------------------------------------------- helpers
-
-async function modal<T>(name: string, fn: (ctx: any) => Promise<T>): Promise<T> {
-  ownEdits++;
-  try {
-    return (await core.executeAsModal(fn as any, { commandName: name })) as T;
-  } finally {
-    ownEdits--;
-    ownEditUntil = Date.now() + 400;
+export function disposeNotifications(): void {
+  const subscription = notifications;
+  notifications = null;
+  if (subscription) {
+    void subscription.ready.then(() => action.removeNotificationListener(EVENTS, subscription.listener)).catch(() => {});
   }
 }
 
-function activeDoc(): any | null {
-  return app.documents.length ? app.activeDocument : null;
+function canvasOf(doc: Document): Bounds {
+  return integerBounds({ left: 0, top: 0, right: doc.width, bottom: doc.height }, doc.title);
 }
 
-async function grab(params: Record<string, unknown>, what: string): Promise<{ image: Pixels; bounds: Bounds; profile: string }> {
-  let res: any;
-  try {
-    res = await imaging.getPixels({ componentSize: 8, colorSpace: "RGB", ...params } as any);
-  } catch (e: any) {
-    throw new Error(`Couldn't read pixels from ${what}. Pick a pixel layer, or set Source to Visible. (${e?.message ?? e})`);
-  }
-  const imageData = res.imageData;
-  try {
-    const data = new Uint8Array(await imageData.getData({ chunky: true }));
-    const components = imageData.components as 3 | 4;
-    return { image: { data, width: imageData.width, height: imageData.height, components }, bounds: res.sourceBounds, profile: imageData.colorProfile };
-  } finally {
-    imageData.dispose();
-  }
+function targetOf(doc: Document, layer: Layer | null): SourceTarget {
+  const canvas = canvasOf(doc);
+  const name = layer?.name ?? "Visible";
+  const resolution = doc.resolution;
+  return {
+    docId: doc.id, layerId: layer?.id ?? null, historyId: historyId(doc), name, canvas,
+    bounds: layer ? integerBounds(layer.boundsNoEffects ?? layer.bounds, name) : canvas,
+    resolution: Number.isFinite(resolution) && resolution > 0 && resolution <= 10_000 ? resolution : 72,
+    profileName: doc.colorProfileName ?? "",
+  };
 }
 
-async function putPixels(docId: number, layerId: number, img: Pixels, at: { left: number; top: number }, profile: string): Promise<void> {
-  const opts: any = { width: img.width, height: img.height, components: img.components, chunky: true, colorSpace: "RGB" };
-  if (profile) opts.colorProfile = profile;
-  const data = await imaging.createImageDataFromBuffer(img.data as Uint8Array, opts);
-  try {
-    await imaging.putPixels({ documentID: docId, layerID: layerId, imageData: data, targetBounds: at } as any);
-  } finally {
-    data.dispose();
-  }
+function selectedLayer(doc: Document): Layer {
+  const layer = doc.activeLayers[0];
+  if (!layer) throw new Error("Select a layer, or set Source to Visible.");
+  if (layer.kind === constants.LayerKind.GROUP) throw new Error("Pick a layer inside the group, or set Source to Visible.");
+  return layer;
 }
 
-async function putMask(docId: number, layerId: number, gray: Uint8Array, width: number, height: number, at: { left: number; top: number }): Promise<void> {
-  const data = await imaging.createImageDataFromBuffer(gray, { width, height, components: 1, chunky: true, colorSpace: "Grayscale" } as any);
-  try {
-    await (imaging as any).putLayerMask({ documentID: docId, layerID: layerId, imageData: data, targetBounds: at });
-  } finally {
-    data.dispose();
-  }
+function sourceChanged(): Error {
+  return new Error("The source changed. Refresh the preview and try again.");
 }
 
-function crop(img: Pixels, cx: number, cy: number, w: number, h: number): { image: Pixels; x: number; y: number } {
-  const cw = Math.min(w, img.width), ch = Math.min(h, img.height);
-  const x0 = Math.max(0, Math.min(img.width - cw, Math.round(cx - cw / 2)));
-  const y0 = Math.max(0, Math.min(img.height - ch, Math.round(cy - ch / 2)));
-  const C = img.components;
-  const out = new Uint8Array(cw * ch * C);
-  for (let y = 0; y < ch; y++) out.set(img.data.subarray(((y0 + y) * img.width + x0) * C, ((y0 + y) * img.width + x0 + cw) * C), y * cw * C);
-  return { image: { data: out, width: cw, height: ch, components: C }, x: x0, y: y0 };
+function verifyTarget(expected: SourceTarget, layer: Layer | null, expectedHistory = expected.historyId): void {
+  const doc = requireDocument(expected.docId);
+  validateRgb8(doc);
+  if ((layer?.id ?? null) !== expected.layerId || historyId(doc) !== expectedHistory) throw sourceChanged();
+  const now = targetOf(doc, layer);
+  if (now.resolution !== expected.resolution || now.profileName !== expected.profileName
+      || !equalBounds(now.canvas, expected.canvas) || !equalBounds(now.bounds, expected.bounds)) throw sourceChanged();
 }
 
-function resolvedPalette(s: DitherSettings, source: SourceState): { all: string[]; active: RGB[] | null } {
+function verifySource(target: SourceTarget): Document {
+  const doc = requireDocument(target.docId);
+  verifyTarget(target, target.layerId === null ? null : doc.activeLayers[0] ?? null);
+  return doc;
+}
+
+function matchingSource(revision: number | undefined): SourceState | null {
+  return src && (revision === undefined || revision === src.revision) ? src : null;
+}
+
+function resolvedPalette(s: DitherSettings, source: Pick<SourceState, "fit" | "auto" | "autoKey">): { all: string[]; active: RGB[] | null } {
   if (s.mode === "indexed" && s.paletteId === "auto") {
-    const key = JSON.stringify([s.autoColors, s.levels, s.invert, source.docId, source.layerId, source.fit.width]);
+    const key = JSON.stringify([s.autoColors, s.levels, s.invert]);
     if (source.autoKey !== key || !source.auto) {
-      source.auto = autoPalette(source.fit, { levels: s.levels, invert: s.invert }, s.autoColors).map((c) => toHex(c));
+      source.auto = autoPalette(source.fit, { levels: s.levels, invert: s.invert }, s.autoColors).map(toHex);
       source.autoKey = key;
     }
   }
@@ -166,17 +154,25 @@ function resolvedPalette(s: DitherSettings, source: SourceState): { all: string[
   return { all, active: activePalette(s, all) };
 }
 
-/** Size of one output pixel in document pixels. */
-function docPixel(s: DitherSettings, source: SourceState): number {
-  const dpiFactor = s.dpi > 0 ? Math.max(1, source.resolution / s.dpi) : 1;
-  return Math.max(1, Math.round(s.pixelSize * dpiFactor));
+function docPixel(s: DitherSettings, target: SourceTarget): number {
+  const factor = s.dpi > 0 ? Math.max(1, target.resolution / s.dpi) : 1;
+  return Math.max(1, Math.round(s.pixelSize * factor));
 }
 
-// ---------------------------------------------------------------- status and preflight
+function optionsAt(s: DitherSettings, active: RGB[] | null, target: SourceTarget, bounds: Bounds, scale: number): Partial<RenderOptions> {
+  const pixel = docPixel(s, target);
+  // Full-size pixel blocks start at the source bounds, even for an offset layer or clipped read.
+  const origin = {
+    x: Math.round(target.bounds.left / pixel) + Math.round((bounds.left - target.bounds.left) / pixel),
+    y: Math.round(target.bounds.top / pixel) + Math.round((bounds.top - target.bounds.top) / pixel),
+  };
+  return toEngine(s, active, scale, origin, target.resolution);
+}
 
 export interface Check { id: "doc" | "layer" | "mode" | "bits" | "profile"; label: string; ok: boolean; fixable: boolean }
 export interface Status {
   hasDoc: boolean;
+  documentId?: number;
   docName: string;
   layerName: string;
   selectedCount: number;
@@ -188,10 +184,8 @@ export interface Status {
 export const getStatus = async (source: Source): Promise<Status> => {
   ensureNotifications();
   const doc = activeDoc();
-  if (!doc) {
-    return { hasDoc: false, docName: "", layerName: "", selectedCount: 0, summary: "No document open", checks: [], ready: false, };
-  }
-  const layers = doc.activeLayers as any[];
+  if (!doc) return { hasDoc: false, docName: "", layerName: "", selectedCount: 0, summary: "No document open", checks: [], ready: false };
+  const layers = doc.activeLayers;
   const layer = layers[0];
   const mode = doc.mode === constants.DocumentMode.RGB;
   const bits = doc.bitsPerChannel === constants.BitsPerChannelType.EIGHT;
@@ -205,60 +199,74 @@ export const getStatus = async (source: Source): Promise<Status> => {
     { id: "bits", label: bits ? "8 bits per channel" : `${String(doc.bitsPerChannel).replace("bitDepth", "")}-bit`, ok: bits, fixable: !bits },
     { id: "profile", label: srgb ? "sRGB profile" : `Profile: ${profile}`, ok: srgb, fixable: !srgb },
   ];
-  const ready = layerOk && mode && bits;
   const summary = [mode ? "RGB" : "Not RGB", bits ? "8-bit" : "Not 8-bit", srgb ? "sRGB" : profile.slice(0, 18)].join(" · ");
-  return { hasDoc: true, docName: doc.title ?? doc.name, layerName: source === "merged" ? "Visible" : layer?.name ?? "", selectedCount: layers.length, summary, checks, ready };
+  return { hasDoc: true, documentId: doc.id, docName: doc.title, layerName: source === "merged" ? "Visible" : layer?.name ?? "", selectedCount: layers.length, summary, checks, ready: layerOk && mode && bits };
 };
 
-export const fixIssue = async (id: Check["id"]): Promise<void> => {
-  await modal("Ditherkit document fix", async () => {
-    const doc = activeDoc();
-    if (!doc) return;
-    if (id === "mode") await doc.changeMode(constants.ChangeMode.RGB);
-    if (id === "bits") doc.bitsPerChannel = constants.BitsPerChannelType.EIGHT;
-    if (id === "profile") await doc.convertProfile("sRGB IEC61966-2.1", constants.Intent.RELATIVECOLORIMETRIC, true, false);
-  });
-};
+export const fixIssue = async (id: Check["id"], documentId?: number): Promise<void> => mutate(async () => {
+  if (id !== "mode" && id !== "bits" && id !== "profile") throw new Error("Choose a fixable document check.");
+  const original = requireDocument(documentId);
+  const history = historyId(original);
+  let edited = false;
+  try {
+    await writeModal("Ditherkit document fix", async (ctx) => {
+      const doc = requireDocument(original.id);
+      if (historyId(doc) !== history) throw sourceChanged();
+      const check = () => { checkCancel(ctx); requireDocument(doc.id); };
+      await withHistory(ctx, doc.id, "Ditherkit document fix", check, async () => {
+        if (historyId(doc) !== history) throw sourceChanged();
+        edited = true;
+        if (id === "mode") await doc.changeMode(constants.ChangeMode.RGB);
+        if (id === "bits") doc.bitsPerChannel = constants.BitsPerChannelType.EIGHT;
+        if (id === "profile") await doc.convertProfile("sRGB IEC61966-2.1", constants.Intent.RELATIVECOLORIMETRIC, true, false);
+      });
+    });
+  } finally {
+    if (edited) changed("historyStateChanged");
+  }
+});
 
-// ---------------------------------------------------------------- source and preview
+export interface SourceInfo { name: string; width: number; height: number; fitScale: number; histogram: number[]; revision: number }
 
-export interface SourceInfo { name: string; width: number; height: number; fitScale: number; histogram: number[] }
+function newState(target: SourceTarget, revision: number, read: PixelRead, size: Size): Omit<SourceState, "selection"> {
+  const fit = sample(read, target.bounds, size);
+  const fullFit = size.width === width(target.bounds) && size.height === height(target.bounds) ? read : null;
+  return { target, revision, fit, fullFit, fitScale: sampleScale(fit, target.bounds), auto: null };
+}
 
-/** Reads the source at preview size. Full resolution is only read when the preview zooms in or a dither starts. */
-export const loadSource = async (source: Source): Promise<SourceInfo> => {
+export const loadSource = async (source: Source, documentId?: number): Promise<SourceInfo> => {
+  if (source !== "layer" && source !== "merged") throw new Error("Choose Layer or Visible as the source.");
+  if (!visible) throw new Error("Ditherkit’s panel is hidden.");
   ensureNotifications();
-  return modal("Ditherkit preview", async () => {
-    const doc = activeDoc();
-    if (!doc) throw new Error("Open a document to start.");
-    if (doc.mode !== constants.DocumentMode.RGB || doc.bitsPerChannel !== constants.BitsPerChannelType.EIGHT) {
-      throw new Error("Ditherkit needs an RGB, 8-bit document. Use the check below to convert it.");
-    }
-    let layer: any = null;
-    if (source === "layer") {
-      layer = doc.activeLayers[0];
-      if (!layer) throw new Error("Select a layer, or set Source to Visible.");
-      if (layer.kind === constants.LayerKind.GROUP) throw new Error(`“${layer.name}” is a group. Pick a layer inside it, or set Source to Visible.`);
-    }
-    const b = layer ? layer.bounds : { left: 0, top: 0, right: doc.width, bottom: doc.height };
-    const w = b.right - b.left, h = b.bottom - b.top;
-    if (w <= 0 || h <= 0) throw new Error(`“${layer ? layer.name : doc.title}” is empty.`);
-
-    const params: Record<string, unknown> = { documentID: doc.id };
-    if (layer) params.layerID = layer.id;
-    const fullSize = Math.max(w, h) <= PREVIEW_MAX;
-    if (!fullSize) params.targetSize = w >= h ? { width: PREVIEW_MAX } : { height: PREVIEW_MAX };
-    const fit = await grab(params, layer ? `“${layer.name}”` : "the document");
-    const fitScale = fit.image.width / w;
-
-    const tiles = downscale(fit.image, 120);
-    src = {
-      docId: doc.id, layerId: layer ? layer.id : null, name: layer ? layer.name : "Visible",
-      bounds: { left: b.left, top: b.top, right: b.right, bottom: b.bottom }, resolution: doc.resolution ?? 72,
-      profile: fit.profile, fit: fit.image, fitScale, beforeKey: "",
-      tiles, tilesScale: tiles.width / w, autoKey: "", auto: null, full: fullSize ? fit.image : null,
-    };
-    return { name: src.name, width: Math.round(w), height: Math.round(h), fitScale, histogram: histogram(fit.image) };
-  });
+  const doc = requireDocument(documentId);
+  validateRgb8(doc);
+  const target = targetOf(doc, source === "layer" ? selectedLayer(doc) : null);
+  const selection = selectedIds(doc).join(",");
+  const key = JSON.stringify([target, selection]);
+  if (loading?.key === key) return loading.promise;
+  invalidate();
+  const revision = sourceVersion;
+  const current = () => {
+    if (!visible || revision !== sourceVersion) throw new Error("The preview request was superseded.");
+    if (selectedIds(verifySource(target)).join(",") !== selection) throw sourceChanged();
+  };
+  const promise = previewJob("source", async () => {
+    current();
+    const size = scaledSize(target.bounds, PREVIEW_MAX);
+    const read = await readModal(async (ctx) => {
+      const check = () => { checkCancel(ctx); current(); };
+      return readPixels(target, target.bounds, size, check);
+    });
+    current();
+    src = { ...newState(target, revision, read, size), selection };
+    return { name: target.name, width: width(target.bounds), height: height(target.bounds), fitScale: src.fitScale, histogram: histogram(src.fit), revision };
+  }, () => { throw new Error("The preview request was superseded."); });
+  loading = { key, promise };
+  try {
+    return await promise;
+  } finally {
+    if (loading?.promise === promise) loading = null;
+  }
 };
 
 export interface PreviewResult {
@@ -267,336 +275,369 @@ export interface PreviewResult {
   height: number;
   palette: string[];
   ms: number;
-  /** The source pixels behind the preview, only when the visible region changed. */
   beforeUrl: string | null;
-  /** The region shown, in document pixels, and its scale (preview pixels per document pixel). */
+  /** Represented rectangle in document pixels. Scale is sampled pixels per document pixel. */
   view: { x: number; y: number; w: number; h: number; scale: number };
 }
 
-/**
- * Renders the preview for a viewport. "fit" uses the downsized source. A numeric zoom crops the
- * full-resolution layer around the viewport's center, sized to the stage, so 100% shows exact pixels
- * of whatever part of the layer you're looking at.
- */
-export const renderPreview = async (s: DitherSettings, vp: Viewport): Promise<PreviewResult | null> => {
-  if (!src) return null;
-  const source = src;
-  const t = Date.now();
-  const { all, active } = resolvedPalette(s, source);
-  const p = docPixel(s, source);
-  const W = source.bounds.right - source.bounds.left, H = source.bounds.bottom - source.bounds.top;
-
-  let image: Pixels, scale: number, x0 = 0, y0 = 0, key: string;
-  if (vp.zoom === "fit") {
-    image = source.fit;
-    scale = source.fitScale;
-    key = "fit";
-  } else {
-    const full = source.full ?? (await modal("Ditherkit preview", () => fullSource(source)));
-    const cw = Math.min(W, Math.ceil(vp.width / vp.zoom)), ch = Math.min(H, Math.ceil(vp.height / vp.zoom));
-    const cx = (vp.cx ?? source.bounds.left + W / 2) - source.bounds.left;
-    const cy = (vp.cy ?? source.bounds.top + H / 2) - source.bounds.top;
-    // Start the crop on the output-pixel grid, so blocks and patterns match the final render.
-    x0 = Math.max(0, Math.min(W - cw, Math.round(cx - cw / 2)));
-    y0 = Math.max(0, Math.min(H - ch, Math.round(cy - ch / 2)));
-    x0 -= x0 % p;
-    y0 -= y0 % p;
-    image = crop(full, x0 + cw / 2, y0 + ch / 2, cw, ch).image;
-    scale = 1;
-    key = `${x0},${y0},${cw},${ch}`;
-  }
-
-  const origin = { x: Math.round(((source.bounds.left + x0) * scale) / Math.max(1, Math.round(p * scale))), y: Math.round(((source.bounds.top + y0) * scale) / Math.max(1, Math.round(p * scale))) };
-  const out = render(image, toEngine(s, active, scale, origin, source.resolution));
-  const beforeUrl = key !== source.beforeKey ? pngDataUrl(image) : null;
-  source.beforeKey = key;
-  const view = vp.zoom === "fit"
-    ? { x: source.bounds.left, y: source.bounds.top, w: W, h: H, scale }
-    : { x: source.bounds.left + x0, y: source.bounds.top + y0, w: image.width, h: image.height, scale: 1 };
-  return { url: pngDataUrl(out), width: out.width, height: out.height, palette: all, ms: Date.now() - t, beforeUrl, view };
-};
-
-/** Forces the next preview to resend the "before" image (after the panel reloads). */
-export const resetPreviewCache = async (): Promise<void> => { if (src) src.beforeKey = ""; };
-
-/** Small previews of each algorithm with the current settings, for the pattern picker. */
-export const renderTiles = async (s: DitherSettings, ids: string[]): Promise<{ id: string; url: string }[]> => {
-  if (!src) return [];
-  const { active } = resolvedPalette(s, src);
-  const tile = crop(src.tiles, src.tiles.width / 2, src.tiles.height / 2, 72, 48).image;
-  return ids.map((id) => {
-    const opts = toEngine({ ...s, algorithm: id, pixelSize: Math.max(1, Math.min(s.pixelSize, 2)) }, active, Math.max(src!.tilesScale, 0.25), { x: 0, y: 0 }, src!.resolution);
-    return { id, url: pngDataUrl(render(tile, opts)) };
-  });
-};
-
-// ---------------------------------------------------------------- full renders
-
-async function fullSource(source: SourceState): Promise<Pixels> {
-  if (source.full) return source.full;
-  const base: Record<string, unknown> = { documentID: source.docId };
-  if (source.layerId !== null) base.layerID = source.layerId;
-  const g = await grab(base, source.layerId !== null ? `“${source.name}”` : "the document");
-  source.full = g.image;
-  source.bounds = g.bounds;
-  return g.image;
-}
-
-function renderFull(s: DitherSettings, source: SourceState, full: Pixels): Pixels {
-  const { active } = resolvedPalette(s, source);
-  const dpiFactor = s.dpi > 0 ? Math.max(1, source.resolution / s.dpi) : 1;
-  const p = Math.max(1, Math.round(s.pixelSize * dpiFactor));
-  return render(full, toEngine(s, active, 1, { x: Math.round(source.bounds.left / p), y: Math.round(source.bounds.top / p) }, source.resolution));
-}
-
-function sameSource(): void {
-  const doc = activeDoc();
-  if (!src || !doc || doc.id !== src.docId) throw new Error("The document changed. Refresh the preview and try again.");
-}
-
-// ---------------------------------------------------------------- apply
-
-/** The dither as a grayscale mask: light pixels reveal the layer, dark ones hide it. */
-function maskPixels(result: Pixels): Uint8Array {
-  const gray = new Uint8Array(result.width * result.height);
-  for (let i = 0; i < gray.length; i++) {
-    const j = i * result.components;
-    const lum = 0.2126 * result.data[j] + 0.7152 * result.data[j + 1] + 0.0722 * result.data[j + 2];
-    gray[i] = result.components === 4 ? (lum * result.data[j + 3]) / 255 : lum;
-  }
-  return gray;
-}
-
-async function ensureMask(layerId: number): Promise<void> {
-  await selectLayer(layerId);
-  try {
-    await action.batchPlay([{ _obj: "make", new: { _class: "channel" }, at: { _ref: "channel", _enum: "channel", _value: "mask" }, using: { _enum: "userMaskEnabled", _value: "revealAll" } }], {});
-  } catch (e: any) { log(`mask: make said: ${e?.message ?? e} (fine if the layer already has one)`); }
-}
-
-function findLayer(layers: any[], id: number): any | null {
-  for (const l of layers) {
-    if (l.id === id) return l;
-    if (l.layers) { const f = findLayer(l.layers, id); if (f) return f; }
-  }
-  return null;
-}
-
-/**
- * Renders the dither at full resolution and writes it as `output`, as a single undo step.
- * PNG export asks for a file first, since a save dialog can't open inside a modal.
- */
-export const applyDither = async (s: DitherSettings, output: Output): Promise<{ message: string; ms: number }> => {
-  sameSource();
-  const source = src!;
-  const t = Date.now();
-  trace.length = 0;
-  log(`apply: output "${output}", algorithm ${s.algorithm}, mode ${s.mode}`);
-  try {
-    let message = "";
-    if (output === "png") {
-      const file = await uxp.storage.localFileSystem.getFileForSaving(`${source.name.replace(/[^\w-]+/g, "-")}-dither.png`, { types: ["png"] });
-      if (!file) return { message: "Export cancelled.", ms: 0 };
-      await modal("Ditherkit", async () => {
-        await writePng(renderFull(s, source, await fullSource(source)), source, file);
-      });
-      message = `Saved ${file.name}.`;
-    } else {
-      await modal("Ditherkit", async (ctx) => {
-        const doc = activeDoc();
-        const result = renderFull(s, source, await fullSource(source));
-        const suspension = await ctx.hostControl.suspendHistory({ documentID: doc.id, name: "Ditherkit" });
-        try {
-          message = await writeOutput(doc, s, source, result, output);
-        } finally {
-          await ctx.hostControl.resumeHistory(suspension);
-        }
-      });
+export const renderPreview = async (settings: DitherSettings, vp: Viewport, revision?: number): Promise<PreviewResult | null> => {
+  const source = matchingSource(revision);
+  if (!source || !visible) return null;
+  const version = ++previewVersion;
+  return previewJob("preview", async () => {
+    const current = () => visible && src === source;
+    if (!current()) return null;
+    const t = Date.now();
+    const s = normalizeSettings(settings);
+    const { target } = source;
+    verifySource(target);
+    const fit = vp?.zoom === "fit";
+    const { read, view } = fit ? { read: target.bounds, view: target.bounds } : previewRoi(target.bounds, vp, docPixel(s, target));
+    const size = scaledSize(read, PREVIEW_MAX);
+    const key = JSON.stringify(read);
+    let input = source.fit;
+    if (!fit && !equalBounds(read, target.bounds)) {
+      if (source.roi?.key !== key) {
+        const raw = source.fullFit ?? await readModal(async (ctx) => {
+          const check = () => {
+            checkCancel(ctx);
+            if (!current()) throw sourceChanged();
+            verifySource(target);
+          };
+          return readPixels(target, read, size, check, true);
+        }).catch((error: unknown) => {
+          if (!current()) return null;
+          throw error;
+        });
+        if (!raw || !current()) return null;
+        source.roi = { key, pixels: sample(raw, read, size) };
+      }
+      input = source.roi.pixels;
     }
-    log(`apply: done, "${message}"`);
-    return { message, ms: Date.now() - t };
-  } catch (e: any) {
-    log(`apply: FAILED ${e?.message ?? e}`);
-    throw e;
-  } finally {
-    try { const doc = activeDoc(); if (doc) log(`layers after:\n${layerList(doc)}`); } catch { /* ignore */ }
-    await flushLog();
-  }
+    if (!current() || version !== previewVersion) return null;
+    const { all, active } = resolvedPalette(s, source);
+    const scale = sampleScale(input, read);
+    const rendered = render(input, optionsAt(s, active, target, read, scale));
+    const viewSize = {
+      width: Math.max(1, Math.round(width(view) * input.width / width(read))),
+      height: Math.max(1, Math.round(height(view) * input.height / height(read))),
+    };
+    const out = sample({ image: rendered, bounds: read, profile: "" }, view, viewSize);
+    const beforeKey = fit ? "fit" : JSON.stringify([read, view]);
+    if (source.before?.key !== beforeKey) {
+      source.before = { key: beforeKey, url: pngDataUrl(sample({ image: input, bounds: read, profile: "" }, view, viewSize)) };
+    }
+    const url = pngDataUrl(out);
+    if (url.length + source.before.url.length > PREVIEW_URL_BUDGET) throw new Error("The preview exceeds the panel image budget.");
+    return {
+      url, width: out.width, height: out.height, palette: all, ms: Date.now() - t, beforeUrl: source.before.url,
+      view: { x: view.left, y: view.top, w: width(view), h: height(view), scale: sampleScale(out, view) },
+    };
+  }, () => null);
 };
 
-// ---------------------------------------------------------------- outputs
+export const resetPreviewCache = async (): Promise<void> => { if (src) src.before = undefined; };
 
-/** Name of the layer a dither becomes. */
-function resultName(s: DitherSettings): string {
-  return `Dither · ${algorithmInfo(s.algorithm).name}`;
-}
-
-async function writeOutput(doc: any, s: DitherSettings, source: SourceState, result: Pixels, output: Output): Promise<string> {
-  const name = resultName(s);
-  const at = { left: source.bounds.left, top: source.bounds.top };
-  const srcLayer = source.layerId !== null ? findLayer(doc.layers, source.layerId) : null;
-  log(`write: output "${output}", source layer ${srcLayer ? `"${srcLayer.name}"` : "none (Visible)"}, result ${result.width}x${result.height}`);
-
-  if (output === "layer" || output === "replace") {
-    if (srcLayer) await selectLayer(srcLayer.id);
-    const layer = await doc.createPixelLayer({ name });
-    if (srcLayer) layer.move(srcLayer, constants.ElementPlacement.PLACEBEFORE);
-    else if (doc.layers[0] && doc.layers[0].id !== layer.id) layer.move(doc.layers[0], constants.ElementPlacement.PLACEBEFORE);
-    await putPixels(doc.id, layer.id, result, at, source.profile);
-    if (output === "replace" && srcLayer) srcLayer.visible = false;
-    if (srcLayer) await selectLayer(srcLayer.id);
-    return output === "replace" ? `Added “${name}” and hid the original.` : `Added “${name}”.`;
-  }
-
-  if (output === "separate") {
+const TILE_IDS = new Set(ALGORITHMS.map((algorithm) => algorithm.id));
+const TILE_URL_BUDGET = 640 * 1024;
+export const renderTiles = async (settings: DitherSettings, ids: string[], revision?: number): Promise<{ id: string; url: string }[]> => {
+  const source = matchingSource(revision);
+  if (!source || !visible || !Array.isArray(ids)) return [];
+  return previewJob("tiles", async () => {
+    if (!visible || src !== source) return [];
+    verifySource(source.target);
+    const s = normalizeSettings(settings);
     const { active } = resolvedPalette(s, source);
-    const colors = outputColors({ ...DEFAULTS, ...toEngine(s, active, 1, { x: 0, y: 0 }) });
-    const idx = separate(result, colors);
-    if (srcLayer) await selectLayer(srcLayer.id);
-    const group = await doc.createLayerGroup({ name: `${name} · colors` });
-    if (srcLayer) group.move(srcLayer, constants.ElementPlacement.PLACEBEFORE);
-    const W = doc.width, H = doc.height;
-    let made = 0;
-    for (let k = colors.length - 1; k >= 0; k--) {
-      let any = false;
-      const mask = new Uint8Array(W * H);
-      for (let y = 0; y < result.height; y++) {
-        const dy = y + at.top;
-        if (dy < 0 || dy >= H) continue;
-        for (let x = 0; x < result.width; x++) {
-          const dx = x + at.left;
-          if (dx < 0 || dx >= W) continue;
-          if (idx[y * result.width + x] === k) {
-            const a = result.components === 4 ? result.data[(y * result.width + x) * 4 + 3] : 255;
-            mask[dy * W + dx] = a;
-            if (a) any = true;
-          }
-        }
-      }
-      if (!any) continue;
-      const c = colors[k];
-      log(`write: color layer ${toHex(c)}`);
-      await action.batchPlay([{
-        _obj: "make",
-        _target: [{ _ref: "contentLayer" }],
-        using: { _obj: "contentLayer", name: toHex(c).toUpperCase(), type: { _obj: "solidColorLayer", color: { _obj: "RGBColor", red: c[0], grain: c[1], blue: c[2] } } },
-      }], {});
-      const fill = doc.activeLayers[0];
-      fill.move(group, constants.ElementPlacement.PLACEINSIDE);
-      await putMask(doc.id, fill.id, mask, W, H, { left: 0, top: 0 });
-      made++;
+    const fit = source.fit;
+    const bounds = { left: 0, top: 0, right: fit.width, bottom: fit.height };
+    const size = scaledSize(bounds, 120);
+    const sampled = sample({ image: fit, bounds, profile: "" }, bounds, size);
+    const w = Math.min(72, size.width), h = Math.min(48, size.height);
+    const left = Math.floor((size.width - w) / 2), top = Math.floor((size.height - h) / 2);
+    const tile = sample({ image: sampled, bounds: { left: 0, top: 0, right: size.width, bottom: size.height }, profile: "" },
+      { left, top, right: left + w, bottom: top + h }, { width: w, height: h });
+    const result: { id: string; url: string }[] = [];
+    let bytes = 0;
+    for (const id of new Set(ids.slice(0, TILE_IDS.size))) {
+      if (!TILE_IDS.has(id)) continue;
+      const options = toEngine({ ...s, algorithm: id, pixelSize: Math.min(s.pixelSize, 2) }, active, Math.max(source.fitScale, 0.25), { x: 0, y: 0 }, source.target.resolution);
+      const url = pngDataUrl(render(tile, options));
+      bytes += url.length;
+      if (bytes > TILE_URL_BUDGET) break;
+      result.push({ id, url });
     }
-    if (srcLayer) await selectLayer(srcLayer.id);
-    return `Added ${made} color layers in “${name} · colors”.`;
-  }
-
-  if (output === "mask") {
-    if (!srcLayer) throw new Error("Layer mask output needs a layer as the source.");
-    log("write: adding a layer mask");
-    await ensureMask(srcLayer.id);
-    await putMask(doc.id, srcLayer.id, maskPixels(result), result.width, result.height, at);
-    log("write: mask pixels written");
-    return `Masked “${srcLayer.name}” with the dither.`;
-  }
-
-  if (output === "document") {
-    const newDoc = await app.createDocument({
-      width: result.width, height: result.height, resolution: source.resolution,
-      mode: constants.NewDocumentMode.RGB, fill: constants.DocumentFill.TRANSPARENT, name,
-    } as any);
-    if (!newDoc) throw new Error("Photoshop couldn't create the new document.");
-    await putPixels(newDoc.id, newDoc.layers[0].id, result, { left: 0, top: 0 }, source.profile);
-    return `Opened “${name}” as a new document.`;
-  }
-  return "";
-}
-
-async function writePng(result: Pixels, source: SourceState, file: any): Promise<void> {
-  const newDoc = await app.createDocument({
-    width: result.width, height: result.height, resolution: source.resolution,
-    mode: constants.NewDocumentMode.RGB, fill: constants.DocumentFill.TRANSPARENT, name: "Ditherkit export",
-  } as any);
-  if (!newDoc) throw new Error("Photoshop couldn't create the export document.");
-  try {
-    await putPixels(newDoc.id, newDoc.layers[0].id, result, { left: 0, top: 0 }, source.profile);
-    await newDoc.saveAs.png(file, { compression: 6 } as any, true);
-  } finally {
-    await newDoc.closeWithoutSaving();
-  }
-}
-
-// ---------------------------------------------------------------- batch
-
-export const stopBatch = async (): Promise<void> => { batchStop = true; };
-
-/** Dithers every selected pixel layer with the same settings, each to its own output. One undo step. */
-export const ditherSelected = async (s: DitherSettings, output: Output): Promise<string> => {
-  if (output === "png") throw new Error("Batch can't export PNG files. Choose another output.");
-  batchStop = false;
-  let done = 0, total = 0;
-  await modal("Ditherkit batch", async (ctx) => {
-    const doc = activeDoc();
-    if (!doc) throw new Error("Open a document first.");
-    const layers = [...(doc.activeLayers as any[])].filter((l) => l.kind !== constants.LayerKind.GROUP);
-    total = layers.length;
-    if (!total) throw new Error("Select one or more layers to batch.");
-    const suspension = await ctx.hostControl.suspendHistory({ documentID: doc.id, name: "Ditherkit batch" });
-    try {
-      for (const layer of layers) {
-        if (batchStop) break;
-        const g = await grab({ documentID: doc.id, layerID: layer.id }, `“${layer.name}”`);
-        if (!g.image.width || !g.image.height) { done++; continue; }
-        const fit = downscale(g.image, PREVIEW_MAX);
-        const one: SourceState = {
-          docId: doc.id, layerId: layer.id, name: layer.name, bounds: g.bounds, resolution: doc.resolution ?? 72, profile: g.profile,
-          fit, fitScale: fit.width / g.image.width, beforeKey: "",
-          tiles: fit, tilesScale: 1, autoKey: "", auto: null, full: g.image,
-        };
-        await writeOutput(doc, s, one, renderFull(s, one, g.image), output);
-        done++;
-        progressListener?.(done, total);
-      }
-    } finally {
-      await ctx.hostControl.resumeHistory(suspension);
-    }
-  });
-  return batchStop ? `Stopped after ${done} of ${total} layers.` : `Dithered ${done} layer${done === 1 ? "" : "s"}.`;
+    return result;
+  }, () => []);
 };
 
-// ---------------------------------------------------------------- palettes and files
+const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+function preflight(settings: DitherSettings, target: SourceTarget): void {
+  preflightFull(target.bounds, docPixel(settings, target), settings.mode === "rgb",
+    settings.denoise > 0 || settings.sharpen > 0, settings.edge === "rounded");
+}
+
+async function fullRender(
+  s: DitherSettings, target: SourceTarget, cached: SourceState | null, output: Output, log: StageLog,
+  check: CheckCancel, isCancelled: () => boolean, stage: (fraction: number, label: string) => void,
+): Promise<{ result: PixelRead; colors: RGB[] }> {
+  stage(0.05, "Reading source pixels");
+  await log.stage(`read document=${target.docId} layer=${target.layerId ?? "visible"} ${width(target.bounds)}x${height(target.bounds)} history=${target.historyId ?? "current"}`);
+  const read = cached?.fullFit ?? await readPixels(target, target.bounds, undefined, check);
+  check();
+  const sampleSize = scaledSize(target.bounds, PREVIEW_MAX);
+  const auto = s.mode === "indexed" && s.paletteId === "auto";
+  const { active } = cached ? resolvedPalette(s, cached) : auto
+    ? resolvedPalette(s, newState(target, 0, read, sampleSize))
+    : { active: activePalette(s, paletteHex(s, null)) };
+  const bounds = alignToPixelGrid(read.bounds, target.bounds, docPixel(s, target));
+  stage(0.35, "Rendering dither");
+  await log.stage(`compute algorithm=${s.algorithm} mode=${s.mode} ${width(bounds)}x${height(bounds)}`);
+  check();
+  const input = sample(read, bounds, { width: width(bounds), height: height(bounds) });
+  const options = optionsAt(s, active, target, bounds, 1);
+  const image = await renderAsync(input, options, isCancelled).catch((error: unknown) => {
+    check();
+    throw error;
+  });
+  await tick();
+  check();
+  const colors = output === "separate" ? outputColors({ ...DEFAULTS, ...options }) : [];
+  stage(0.8, "Writing output");
+  await log.stage(`write output=${output} document=${target.docId} ${image.width}x${image.height}`);
+  check();
+  return { result: { image, bounds, profile: read.profile }, colors };
+}
+
+const resultName = (s: DitherSettings) => `Dither · ${algorithmInfo(s.algorithm).name}`;
+
+export const applyDither = async (
+  settings: DitherSettings, output: Output, revision?: number,
+): Promise<{ message: string; ms: number }> => mutate(async () => {
+  const source = matchingSource(revision);
+  if (!source) throw sourceChanged();
+  const { target } = source;
+  verifySource(target);
+  validateOutput(output, target.layerId === null ? "merged" : "layer");
+  const s = normalizeSettings(settings);
+  preflight(s, target);
+  const start = Date.now();
+  const log = new StageLog();
+  const file = output === "png"
+    ? await uxp.storage.localFileSystem.getFileForSaving(`${target.name.replace(/[^\w-]+/g, "-")}-dither.png`, { types: ["png"] })
+    : null;
+  if (output === "png" && !file) return { message: "Export cancelled.", ms: 0 };
+  let edited = false;
+  try {
+    const message = await writeModal("Ditherkit", async (ctx) => {
+      const document = verifySource(target);
+      const layer = target.layerId === null ? null : document.activeLayers[0];
+      const check = () => { checkCancel(ctx); requireDocument(target.docId); };
+      const verify = () => { check(); if (src !== source) throw sourceChanged(); verifySource(target); };
+      verify();
+      if (output === "mask" && layer) await ensureNoUserMask(document, layer);
+      const { result, colors } = await fullRender(s, target, source, output, log, verify, () => ctx.isCancelled,
+        (fraction, label) => report(ctx, fraction, label));
+      if (output === "mask" || output === "separate") {
+        if (!validBounds(intersect(target.canvas, result.bounds))) throw new Error("The source has no pixels inside the document canvas for this output.");
+      }
+      const name = resultName(s);
+      if (output === "document" || output === "png") {
+        const owner = new OwnedDocuments(ctx);
+        try {
+          verify();
+          edited = true;
+          const created = await writeDocument(owner, file ? "Ditherkit export" : name, result, target.bounds, target.resolution, () => checkCancel(ctx));
+          if (file) {
+            requireDocument(created.id);
+            checkCancel(ctx);
+            await created.saveAs.png(file, undefined, true);
+            await owner.close(created);
+            restoreDocument(document);
+            return `Saved ${file.name}.`;
+          }
+          await owner.keep(() => checkCancel(ctx));
+          return `Opened “${name}” as a new document.`;
+        } catch (error) {
+          await owner.cleanup();
+          if (!ctx.isCancelled) restoreDocument(document);
+          throw error;
+        }
+      }
+      return withHistory(ctx, document.id, "Ditherkit", check, async () => {
+        verify();
+        edited = true;
+        return writeLayerOutput(document, layer, name, result, output, colors, target.canvas, { pixels: 0, layers: 0 }, check);
+      });
+    });
+    await log.stage("apply committed");
+    return { message, ms: Date.now() - start };
+  } catch (error) {
+    await log.stage(`apply failed: ${String(error)}`);
+    throw error;
+  } finally {
+    if (edited) changed("historyStateChanged");
+  }
+});
+
+export const stopBatch = async (): Promise<void> => { if (batch) batch.stopped = true; };
+
+const BATCH_PIXELS = 96_000_000;
+const BATCH_LAYERS = 128;
+export const ditherSelected = async (settings: DitherSettings, output: Output, revision?: number): Promise<string> => mutate(async () => {
+  validateOutput(output, "layer", true);
+  const source = matchingSource(revision);
+  if (revision !== undefined && !source) throw sourceChanged();
+  if (revision !== undefined && source?.target.layerId === null) throw new Error("Choose Layer as the source to dither selected layers.");
+  const s = normalizeSettings(settings);
+  const original = requireDocument();
+  if (revision !== undefined && source) verifySource(source.target);
+  validateRgb8(original);
+  const selection = selectedIds(original).join(",");
+  if (revision !== undefined && source?.selection !== selection) throw sourceChanged();
+  const layers = Array.from(original.activeLayers).filter((layer) => layer.kind !== constants.LayerKind.GROUP);
+  if (!layers.length) throw new Error("Select one or more layers to batch.");
+  if (layers.length > BATCH_LAYERS) throw new Error("Choose no more than 128 layers per batch.");
+  const targets = layers.map((layer) => targetOf(original, layer));
+  for (const target of targets) preflight(s, target);
+  if (targets.reduce((sum, target) => sum + area(target.bounds), 0) > BATCH_PIXELS) {
+    throw new Error("The selected layers exceed Ditherkit’s batch pixel budget. Select fewer layers and try again.");
+  }
+
+  const task = { stopped: false };
+  batch = task;
+  const log = new StageLog();
+  let edited = false;
+  let done = 0;
+  let outputDocuments: OwnedDocuments | undefined;
+  const total = layers.length;
+  const emitProgress = () => progressListener?.(done, total);
+  try {
+    await writeModal("Ditherkit batch", async (ctx) => {
+      const doc = requireDocument(original.id);
+      validateRgb8(doc);
+      if (revision !== undefined && source) {
+        if (src !== source) throw sourceChanged();
+        verifySource(source.target);
+      }
+      const startingLayers = layerList(doc);
+      let expectSelection = selection;
+      let expectHistory = targets[0].historyId;
+      const check = () => { checkCancel(ctx, task.stopped); requireDocument(doc.id); };
+      const verify = (target: SourceTarget, layer: Layer) => {
+        check();
+        if (selectedIds(doc).join(",") !== expectSelection) throw sourceChanged();
+        verifyTarget(target, layer, expectHistory);
+      };
+      const owner = new OwnedDocuments(ctx);
+      if (output === "document") outputDocuments = owner;
+      const budget = { pixels: 0, layers: 0 };
+      for (const target of targets) {
+        const layer = startingLayers.get(target.layerId!);
+        if (!layer) throw sourceChanged();
+        verify(target, layer);
+        if (output === "mask") await ensureNoUserMask(doc, layer);
+      }
+      const run = async () => {
+        emitProgress();
+        const name = resultName(s);
+        for (const target of targets) {
+          const layer = startingLayers.get(target.layerId!)!;
+          verify(target, layer);
+          const cached = source?.target.docId === target.docId && source.target.layerId === target.layerId
+            && source.target.historyId === expectHistory && equalBounds(source.target.bounds, target.bounds) ? source : null;
+          const { result, colors } = await fullRender(s, { ...target, historyId: expectHistory }, cached, output, log,
+            () => verify(target, layer), () => ctx.isCancelled || task.stopped,
+            (fraction, label) => report(ctx, (done + fraction) / total, label));
+          edited = true;
+          if (output === "document") {
+            await writeDocument(owner, name, result, target.bounds, target.resolution, () => checkCancel(ctx, task.stopped));
+            restoreDocument(doc);
+          } else {
+            await writeLayerOutput(doc, layer, name, result, output, colors, target.canvas, budget, check);
+          }
+          check();
+          expectSelection = selectedIds(doc).join(",");
+          expectHistory = historyId(doc);
+          done++;
+          emitProgress();
+          report(ctx, done / total, "Dithering selected layers");
+        }
+      };
+      if (output === "document") {
+        try {
+          await run();
+          await owner.keep(check);
+        } catch (error) {
+          await owner.cleanup();
+          if (!ctx.isCancelled) restoreDocument(doc);
+          throw error;
+        }
+      } else {
+        await withHistory(ctx, doc.id, "Ditherkit batch", check, run);
+      }
+    });
+    await log.stage(`batch committed layers=${done}`);
+    return `Dithered ${done} layer${done === 1 ? "" : "s"}.`;
+  } catch (error) {
+    await log.stage(`batch interrupted after ${done}/${total}: ${String(error)}`);
+    outputDocuments?.checkClosed(error);
+    if (task.stopped && error instanceof Cancelled) return "Batch cancelled. Changes were rolled back.";
+    throw error;
+  } finally {
+    batch = null;
+    if (edited) changed("historyStateChanged");
+  }
+});
+
+type ImportFile = NonNullable<Awaited<ReturnType<typeof uxp.storage.localFileSystem.getFileForSaving>>>;
+const MAX_IMPORT_BYTES = 4 * 1024 * 1024;
+
+async function checkImportSize(file: ImportFile): Promise<void> {
+  const { size } = await file.getMetadata();
+  if (!Number.isSafeInteger(size) || size < 0) throw new Error("Ditherkit couldn't determine the import file size.");
+  if (size > MAX_IMPORT_BYTES) throw new Error("Choose a palette or preset file no larger than 4 MiB.");
+}
 
 export const importPaletteFile = async (): Promise<string[]> => {
   const file = await uxp.storage.localFileSystem.getFileForOpening({ types: ["ase", "aco", "gpl", "txt"] });
   if (!file) return [];
+  await checkImportSize(file);
   const fmt = /\.(gpl|txt)$/i.test(file.name) ? uxp.storage.formats.utf8 : uxp.storage.formats.binary;
   const data = await file.read({ format: fmt });
   const colors = parsePaletteFile(file.name, data as ArrayBuffer | string);
   if (!colors.length) throw new Error(`No colors found in ${file.name}.`);
-  return colors.slice(0, 64).map((c) => toHex(c));
+  return colors.slice(0, MAX_PALETTE_COLORS).map(toHex);
 };
 
-/** Opens an image in Photoshop, pulls n colors from it and closes it again. */
-export const importPaletteFromImage = async (n: number): Promise<string[]> => {
+/** Reads a bounded RGB snapshot and closes only a document opened by this call. */
+export const importPaletteFromImage = async (count: number): Promise<string[]> => mutate(async () => {
+  const n = Number.isFinite(count) ? Math.max(1, Math.min(MAX_AUTO_COLORS, Math.round(count))) : 8;
   const file = await uxp.storage.localFileSystem.getFileForOpening({ types: ["png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "psd"] });
   if (!file) return [];
-  return modal("Ditherkit palette", async () => {
+  return writeModal("Ditherkit palette", async (ctx) => {
     const before = activeDoc();
-    const doc = await app.open(file);
+    const owner = new OwnedDocuments(ctx);
+    const check = () => checkCancel(ctx);
+    check();
     try {
-      if (doc.mode !== constants.DocumentMode.RGB) await doc.changeMode(constants.ChangeMode.RGB);
-      if (doc.bitsPerChannel !== constants.BitsPerChannelType.EIGHT) doc.bitsPerChannel = constants.BitsPerChannelType.EIGHT;
-      const w = doc.width, h = doc.height;
-      const params: Record<string, unknown> = { documentID: doc.id };
-      if (Math.max(w, h) > 400) params.targetSize = w >= h ? { width: 400 } : { height: 400 };
-      const g = await grab(params, file.name);
-      const p = prepare(g.image, {});
-      return extractPalette(p.rgb, p.alpha, n).map((c) => toHex(c));
-    } finally {
-      await doc.closeWithoutSaving();
-      if (before) app.activeDocument = before;
+      const alreadyOpen = Array.from(app.documents).find((doc) => doc.path && doc.path === file.nativePath);
+      const doc = alreadyOpen ?? await app.open(file);
+      if (!owner.wasOpen(doc)) await owner.track(doc);
+      const bounds = canvasOf(doc);
+      const raw = await readPixels({ docId: doc.id, layerId: null, name: file.name, historyId: historyId(doc) }, bounds, scaledSize(bounds, 400), check);
+      const p = prepare(raw.image, {});
+      const colors = extractPalette(p.rgb, p.alpha, n).map(toHex);
+      check();
+      if (!owner.wasOpen(doc)) await owner.close(doc);
+      restoreDocument(before);
+      return colors;
+    } catch (error) {
+      await owner.cleanup();
+      if (!ctx.isCancelled) restoreDocument(before);
+      throw error;
     }
   });
-};
+});
 
 export const exportPaletteFile = async (name: string, colors: string[]): Promise<string> => {
   const file = await uxp.storage.localFileSystem.getFileForSaving(`${name.replace(/[^\w-]+/g, "-") || "palette"}.gpl`, { types: ["gpl"] });
@@ -615,6 +656,7 @@ export const exportPresetsFile = async (json: string): Promise<string> => {
 export const importPresetsFile = async (): Promise<string | null> => {
   const file = await uxp.storage.localFileSystem.getFileForOpening({ types: ["json"] });
   if (!file) return null;
+  await checkImportSize(file);
   return (await file.read({ format: uxp.storage.formats.utf8 })) as string;
 };
 
@@ -629,9 +671,9 @@ const PREFS_KEY = "ditherkit.prefs";
 const OLD_PREFS_KEY = "ditherkit.v2.prefs"; // used by development builds; read once so saved presets carry over
 
 export const loadPrefs = async (): Promise<string | null> => {
-  try { return localStorage.getItem(PREFS_KEY) ?? localStorage.getItem(OLD_PREFS_KEY); } catch { return null; }
+  return localStorage.getItem(PREFS_KEY) ?? localStorage.getItem(OLD_PREFS_KEY);
 };
 
 export const savePrefs = async (json: string): Promise<void> => {
-  try { localStorage.setItem(PREFS_KEY, json); } catch { /* storage is a convenience */ }
+  localStorage.setItem(PREFS_KEY, json);
 };

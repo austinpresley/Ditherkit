@@ -1,6 +1,7 @@
 // The panel's view of the UXP side: the Photoshop functions plus the Bolt UXP helpers it uses.
 // Kept as an explicit interface so the browser harness can implement the same contract.
 import type * as ps from "../../src/api/photoshop";
+import type { DitherSettings, Output, Viewport } from "../../src/shared/settings";
 
 type Fns = typeof ps;
 export type Status = ps.Status;
@@ -8,13 +9,13 @@ export type SourceInfo = ps.SourceInfo;
 
 export interface DitherkitAPI {
   getStatus: Fns["getStatus"];
-  fixIssue: Fns["fixIssue"];
+  fixIssue: (id: ps.Check["id"], documentId?: number) => ReturnType<Fns["fixIssue"]>;
   loadSource: Fns["loadSource"];
-  renderPreview: Fns["renderPreview"];
+  renderPreview: (settings: DitherSettings, viewport: Viewport, revision?: number) => ReturnType<Fns["renderPreview"]>;
   resetPreviewCache: Fns["resetPreviewCache"];
-  renderTiles: Fns["renderTiles"];
-  applyDither: Fns["applyDither"];
-  ditherSelected: Fns["ditherSelected"];
+  renderTiles: (settings: DitherSettings, ids: string[], revision?: number) => ReturnType<Fns["renderTiles"]>;
+  applyDither: (settings: DitherSettings, output: Output, revision?: number) => ReturnType<Fns["applyDither"]>;
+  ditherSelected: (settings: DitherSettings, output: Output, revision?: number) => ReturnType<Fns["ditherSelected"]>;
   stopBatch: Fns["stopBatch"];
   importPaletteFile: Fns["importPaletteFile"];
   importPaletteFromImage: Fns["importPaletteFromImage"];

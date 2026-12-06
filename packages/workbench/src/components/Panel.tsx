@@ -20,12 +20,13 @@ export interface PanelProps {
   tone: HostTone;
   children: ReactNode;
   onKeyDown?: (e: React.KeyboardEvent<HTMLDivElement>) => void;
+  onKeyDownCapture?: (e: React.KeyboardEvent<HTMLDivElement>) => void;
 }
 
 /** Root of every Workbench plugin panel. Sets the theme tokens for everything inside. */
-export function Panel({ theme, tone, children, onKeyDown }: PanelProps): ReactElement {
+export function Panel({ theme, tone, children, onKeyDown, onKeyDownCapture }: PanelProps): ReactElement {
   return (
-    <div className="wb-panel" data-wb-theme={theme} data-wb-tone={tone} onKeyDown={onKeyDown} tabIndex={-1} style={{ position: "relative" }}>
+    <div className="wb-panel" data-wb-theme={theme} data-wb-tone={tone} onKeyDown={onKeyDown} onKeyDownCapture={onKeyDownCapture} tabIndex={-1} style={{ position: "relative" }}>
       {children}
     </div>
   );

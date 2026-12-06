@@ -1,146 +1,141 @@
-import * as Comlink from "comlink";
+import {
+  acceptsWebviewOrigin,
+  connectHost,
+  createHostRequests,
+  STARTUP_MS,
+} from "./shared/webview-bridge";
+import type { WebviewAPI } from "../webview-ui/src/webview";
 import { api } from "./api/api";
 
-import type { WebviewAPI } from "../webview-ui/src/webview";
-import { config } from "../uxp.config";
-import { getColorScheme } from "./api/uxp";
-import { uxp } from "./globals";
-
-interface UXPHTMLWebViewElement extends HTMLElement {
-  uxpAllowInspector: string;
+interface UXPWebview extends HTMLElement {
   src: string;
-  postMessage: (msg: any) => void;
+  postMessage(message: object): void;
 }
 
-export const webviewInitHost = (params: {
-  // webview?: UXPHTMLWebViewElement;
-  multi: boolean | string[];
-}): Promise<WebviewAPI[]> => {
-  const multi = params ? params.multi : false;
-  const id = uxp.entrypoints._pluginInfo.id;
-  return new Promise((resolve, reject) => {
-    let pages = ["main"];
-    if (multi === true || Array.isArray(multi)) {
-      pages = config.manifest.entrypoints.map(
-        (point) => point.id.split(".")!.pop()!,
-      );
-      console.log("webviewInitHost multi pages", pages);
-    }
-    console.log("setup webview for", pages);
-    let apis: WebviewAPI[] = [];
-    pages.map((page, i) => {
-      // if (i > 0) return;
-      let webview = document.createElement("webview") as UXPHTMLWebViewElement;
-      webview.className = "webview-ui";
-      webview.id = `webview-${i}`;
-      webview.uxpAllowInspector = "true";
-      const origin =
-        import.meta.env.VITE_BOLT_MODE === "dev"
-          ? `http://localhost:${import.meta.env.VITE_BOLT_WEBVIEW_PORT}/?page=${page}`
-          : `plugin:/webview-ui/${page}.html`;
-      webview.src = origin;
-
-      const appElement = document.getElementById("app")!;
-      let parent: HTMLElement | null = null;
-      if (i === 0) {
-        parent = appElement;
-      } else {
-        const panelElements = Array.from(
-          document.getElementsByTagName("uxp-panel"),
-        );
-        const found = panelElements.find((item) => {
-          return item.getAttribute("panelid") === `${id}.${page}`;
-        });
-        if (found) parent = found as HTMLElement;
-      }
-      if (parent === null) {
-        return console.error("cannot find parent");
-      }
-      console.log({ parent });
-      webview = parent!.appendChild(webview) as UXPHTMLWebViewElement;
-
-      webview.addEventListener("message", (e) => {
-        console.log("webview message", page, (e as MessageEvent).data);
-      });
-
-      const setupListeners = () => {
-        const backendAPI = { api };
-        const backendEndpoint = {
-          postMessage: (msg: any, transferrables: any) => {
-            console.log("running postMessage", page, msg), transferrables;
-            return webview!.postMessage(msg);
-          },
-          addEventListener: (type: string, handler: any) => {
-            console.log("running addEventListener", webview!.addEventListener);
-            webview!.addEventListener("message", handler);
-          },
-          removeEventListener: (type: string, handler: any) => {
-            console.log(
-              "running removeEventListener",
-              webview!.removeEventListener,
-            );
-            webview!.removeEventListener("message", handler);
-          },
-        };
-
-        console.log({ origin });
-
-        const endpoint = Comlink.windowEndpoint(backendEndpoint);
-
-        // Now we bind to the Webview's APIs
-        //@ts-ignore
-        const comlinkAPI = Comlink.wrap(endpoint) as WebviewAPI;
-        // TODO: might need to adjust for multi webviews
-        apis.push(comlinkAPI);
-        // Once - At End
-        Comlink.expose(
-          backendAPI,
-          endpoint,
-          [origin], // doesn't work in prod
-        );
-        if (apis.length === pages.length) {
-          console.log("webviewInitHost resolved");
-          for (const api of apis) {
-            getColorScheme().then((scheme) => {
-              api.updateColorScheme(scheme);
-            });
-            //@ts-ignore
-            document.theme.onUpdated.addListener(() =>
-              getColorScheme().then((scheme) => {
-                api.updateColorScheme(scheme);
-              }),
-            );
-          }
-          resolve(apis);
-        }
-        // else {
-        //   console.log(
-        //     "webviewInitHost not resolved yet",
-        //     apis.length,
-        //     pages.length,
-        //   );
-        // }
-
-        // Send Basic Message to Webview
-        // webview.postMessage({type: "uxp-to-webview"});
-
-        // Get Basic Messages from Webview
-        // let lastEventId = ''
-        window.addEventListener("message", (e) => console.log("MESSAGE:", e));
-      };
-
-      // Invoke Immediately
-
-      setupListeners();
-
-      // Invoke on loadStop event (seems to cause a race condition in dev mode)
-
-      // let loaded = false;
-      // webview.addEventListener("loadstop", (e) => {
-      // if (loaded) return;
-      // loaded = true;
-      // setupListeners()
-      // });
-    });
-  });
+type ThemeSignal = {
+  addListener(listener: () => void): void;
+  removeListener?(listener: () => void): void;
 };
+
+export function mountWebview(app: HTMLElement) {
+  const dev = import.meta.env.VITE_BOLT_MODE === "dev";
+  const url = dev
+    ? `http://localhost:${import.meta.env.VITE_BOLT_WEBVIEW_PORT}/`
+    : "plugin:/webview-ui/main.html";
+  const status = document.createElement("div");
+  status.className = "bridge-status";
+  status.setAttribute("role", "status");
+  const message = document.createElement("div");
+  status.appendChild(message);
+  const retry = document.createElement("button");
+  retry.textContent = "Retry";
+  status.appendChild(retry);
+  app.appendChild(status);
+
+  const requests = createHostRequests(api);
+  let view: UXPWebview | undefined;
+  let connection: ReturnType<typeof connectHost> | undefined;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
+  let themeUpdate = 0;
+  const theme = (document as Document & { theme?: { onUpdated?: ThemeSignal } }).theme?.onUpdated;
+
+  function notify<K extends keyof WebviewAPI>(name: K, ...args: Parameters<WebviewAPI[K]>) {
+    connection?.notify(name, ...args);
+  }
+
+  function updateTheme() {
+    const current = connection;
+    const session = current?.session;
+    if (!session) return;
+    const update = ++themeUpdate;
+    void api.getColorScheme().then((scheme) => {
+      if (themeUpdate === update && connection === current && current.session === session) {
+        notify("updateColorScheme", scheme);
+      }
+    }).catch(() => { /* The guest can use its default theme. */ });
+  }
+
+  function removeView() {
+    clearTimeout(timeout);
+    connection?.dispose();
+    connection = undefined;
+    if (view) {
+      view.removeEventListener("loadstart", onLoadStart);
+      view.removeEventListener("loaderror", onLoadError);
+      view.remove();
+      view = undefined;
+    }
+  }
+
+  function fail(text: string) {
+    removeView();
+    message.textContent = text;
+    status.style.display = "block";
+    retry.style.display = "inline-block";
+  }
+
+  function onLoadError() {
+    fail(dev
+      ? "Ditherkit could not load the panel. Check that the local dev server is running."
+      : "Ditherkit could not load the panel. Retry to load it again.");
+  }
+
+  function connecting() {
+    clearTimeout(timeout);
+    message.textContent = "Connecting Ditherkit to Photoshop…";
+    status.style.display = "block";
+    retry.style.display = "none";
+    timeout = setTimeout(() => fail("Ditherkit could not connect to Photoshop. Retry to reconnect."), STARTUP_MS);
+  }
+
+  function onLoadStart() {
+    const wasReady = Boolean(connection?.session);
+    connection?.reset();
+    if (wasReady) connecting();
+  }
+
+  function start() {
+    if (disposed) return;
+    removeView();
+    connecting();
+    try {
+      const webview = document.createElement("webview") as UXPWebview;
+      webview.className = "webview-ui";
+      if (dev) webview.setAttribute("uxpAllowInspector", "true");
+      view = webview;
+      webview.addEventListener("loadstart", onLoadStart);
+      webview.addEventListener("loaderror", onLoadError);
+      connection = connectHost({
+        window,
+        source: webview,
+        acceptsOrigin: (origin) => acceptsWebviewOrigin(url, origin),
+        postMessage: (data) => webview.postMessage(data),
+      }, requests, () => {
+        clearTimeout(timeout);
+        status.style.display = "none";
+        updateTheme();
+      });
+      webview.src = url;
+      if (view === webview) app.appendChild(webview);
+    } catch {
+      onLoadError();
+    }
+  }
+
+  retry.addEventListener("click", start);
+  theme?.addListener(updateTheme);
+  start();
+
+  return {
+    notify,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      retry.removeEventListener("click", start);
+      theme?.removeListener?.(updateTheme);
+      removeView();
+      status.remove();
+    },
+  };
+}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { Component, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactElement } from "react";
 import {
   ChevronDownIcon, ColorField, fitScale as fitStageScale, Dialog, LevelsControl, Menu, Panel, PluginHeader, PresetsIcon, PreviewStage, Progress, Section, SettingsIcon,
   Select, Slider, StageBar, StatusLine, SwatchStrip, Tabs, Toast, Toggle, resolveTheme,
@@ -6,7 +6,9 @@ import {
 } from "@andreihuyoa/workbench";
 import { ALGORITHMS, FAMILIES, PALETTES, algorithmInfo, mergeNearDuplicates, parseHex, toHex, type ColorMode, type EdgeStyle, type Family } from "@andreihuyoa/dither-engine";
 import {
-  BUILT_IN_PRESETS, DEFAULT_PREFS, DEFAULT_SETTINGS, OUTPUTS, summarize,
+  BUILT_IN_PRESETS, DEFAULT_PREFS, DEFAULT_SETTINGS, MAX_AUTO_COLORS, MAX_PALETTE_COLORS, OUTPUTS, PRINT_RESOLUTIONS,
+  checkPresetLibrary, mergeUserPresets, normalizePaletteColors, normalizePrefs, normalizeSettings, outputRestriction, paletteHex, parsePresetFile,
+  renameUserPresets, summarize, togglePaletteMute,
   ZOOM_STEPS, type DitherSettings, type Output, type Preset, type Prefs, type Source, type Zoom,
 } from "../../src/shared/settings";
 import { version as VERSION } from "../../package.json";
@@ -18,6 +20,10 @@ const MODES: { id: ColorMode; label: string }[] = [
 const EDGES: { id: EdgeStyle; label: string }[] = [{ id: "crisp", label: "Crisp" }, { id: "soft", label: "Soft" }, { id: "rounded", label: "Rounded" }];
 const SOURCES: { id: Source; label: string }[] = [{ id: "layer", label: "Active layer" }, { id: "merged", label: "Visible" }];
 const CELL_FAMILIES: Family[] = ["halftone", "mosaic", "modulation"];
+const ANGLES = [0, 15, 22.5, 45, 75, 90];
+type DitherAction = "apply" | "batch";
+type Capture = { kind: Source; pending: boolean; info: SourceInfo | null; status: Status | null };
+type Preview = NonNullable<Awaited<ReturnType<DitherkitAPI["renderPreview"]>>> & { zoom: Zoom; auto: boolean };
 
 /** Runs an async job with the latest argument only: calls made while one runs collapse into one follow-up. */
 function useLatest<T>(job: (arg: T) => Promise<void>) {
@@ -42,99 +48,180 @@ function useLatest<T>(job: (arg: T) => Promise<void>) {
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/, "");
 
+class PanelBoundary extends Component<{ api: DitherkitAPI }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render(): ReactElement {
+    if (!this.state.failed) return <DitherkitPanel api={this.props.api} />;
+    return (
+      <Panel theme="instrument-dark" tone="dark">
+        <PluginHeader name="Ditherkit" version={VERSION} />
+        <div className="wb-stage-empty" role="alert">Ditherkit couldn't display the panel.</div>
+        <button className="wb-btn" onClick={() => this.setState({ failed: false })}>Retry</button>
+      </Panel>
+    );
+  }
+}
+
 export function App({ api }: { api: DitherkitAPI }): ReactElement {
+  return <PanelBoundary api={api} />;
+}
+
+function DitherkitPanel({ api }: { api: DitherkitAPI }): ReactElement {
   const [prefs, setPrefs] = useState<Prefs>(DEFAULT_PREFS);
-  const [loaded, setLoaded] = useState(false);
+  const presetsRef = useRef(prefs.presets);
+  const [initialSource, setInitialSource] = useState<Source | null>(null);
   const [hostTheme, setHostTheme] = useState("dark");
-  const [status, setStatus] = useState<Status | null>(null);
-  const [source, setSource] = useState<SourceInfo | null>(null);
+  const captureRef = useRef<Capture>({ kind: DEFAULT_PREFS.source, pending: true, info: null, status: null });
+  const [{ info: source, status, pending: refreshing }, setCapture] = useState(captureRef.current);
   const [sourceError, setSourceError] = useState<string>("");
-  const [preview, setPreview] = useState<{ url: string; width: number; height: number; ms: number; view: { x: number; y: number; w: number; h: number; scale: number } } | null>(null);
-  const [before, setBefore] = useState<string | null>(null);
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const beforeCache = useRef<{ key: string; url: string } | null>(null);
   const [vp, setVp] = useState<{ zoom: Zoom; cx: number | null; cy: number | null }>({ zoom: "fit", cx: null, cy: null });
   const vpRef = useRef(vp);
   const stageSize = useRef({ w: 276, h: 180 });
   const toolrow = useRef<HTMLDivElement>(null);
-  const [palette, setPalette] = useState<string[]>([]);
   const [tiles, setTiles] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [lastMs, setLastMs] = useState<number | null>(null);
   const [working, setWorking] = useState("");
+  const operation = useRef<DitherAction | "fix" | null>(null);
   const [batch, setBatch] = useState<{ done: number; total: number } | null>(null);
   const [menu, setMenu] = useState<"settings" | "presets" | "output" | null>(null);
-  const [dialog, setDialog] = useState<null | { kind: "preflight" } | { kind: "hex"; index: number; value: string } | { kind: "preset"; name: string } | { kind: "manage"; names: string[] }>(null);
+  const [dialog, setDialog] = useState<null | { kind: "preflight"; action: DitherAction | null } | { kind: "hex"; index: number; value: string } | { kind: "preset"; name: string } | { kind: "manage"; presets: Preset[]; names: string[] }>(null);
   const [toast, setToast] = useState<{ message: string; error?: boolean } | null>(null);
   const [marked, setMarked] = useState<number[]>([]);
 
   const s = prefs.settings;
   const settingsRef = useRef(s);
-  settingsRef.current = s;
+  const palette = paletteHex(s, preview?.auto ? preview.palette : null);
 
   const { theme, tone } = resolveTheme(prefs.appearance, hostTheme);
   const family = algorithmInfo(s.algorithm).family;
   const sum = useMemo(() => summarize(s), [s]);
-  const fail = (e: unknown) => setToast({ message: errMsg(e), error: true });
+  const fail = useCallback((e: unknown) => setToast({ message: errMsg(e), error: true }), []);
 
   // ---------------------------------------------------------------- persistence
 
+  const initialPrefs = useRef(DEFAULT_PREFS);
+  const prefsWritable = useRef(false);
   useEffect(() => {
-    api.loadPrefs().then((json) => {
-      if (json) {
-        try {
-          const saved = JSON.parse(json) as Partial<Prefs>;
-          setPrefs({ ...DEFAULT_PREFS, ...saved, settings: { ...DEFAULT_SETTINGS, ...(saved.settings || {}) }, open: { ...DEFAULT_PREFS.open, ...(saved.open || {}) } });
-        } catch { /* start fresh */ }
+    let active = true;
+    const load = async () => {
+      let next = DEFAULT_PREFS;
+      let writable = false;
+      try {
+        const json = await api.loadPrefs();
+        if (json !== null) next = normalizePrefs(JSON.parse(json));
+        writable = true;
+      } catch (e) {
+        if (active) fail(`Couldn't load saved preferences. ${errMsg(e)} Preference changes apply to this session only.`);
       }
-      setLoaded(true);
-    });
-    api.getColorScheme().then((c) => setHostTheme(c.theme)).catch(() => {});
+      if (!active) return;
+      prefsWritable.current = writable;
+      initialPrefs.current = next;
+      presetsRef.current = next.presets;
+      settingsRef.current = next.settings;
+      setPrefs(next);
+      setInitialSource(next.source);
+    };
+    void load();
+    api.getColorScheme().then((c) => { if (active) setHostTheme(c.theme); }).catch(() => {});
     const onTheme = (e: Event) => setHostTheme((e as CustomEvent<string>).detail);
     window.addEventListener("host-theme", onTheme);
-    return () => window.removeEventListener("host-theme", onTheme);
-  }, [api]);
+    return () => { active = false; window.removeEventListener("host-theme", onTheme); };
+  }, [api, fail]);
 
+  const savePrefs = useLatest<Prefs>(async (next) => {
+    try { await api.savePrefs(JSON.stringify(next)); }
+    catch (e) { fail(`Couldn't save preferences. ${errMsg(e)}`); }
+  });
   useEffect(() => {
-    if (!loaded) return;
-    const t = setTimeout(() => api.savePrefs(JSON.stringify(prefs)), 300);
+    if (initialSource === null || !prefsWritable.current || prefs === initialPrefs.current) return;
+    const t = setTimeout(() => savePrefs(prefs), 300);
     return () => clearTimeout(t);
-  }, [prefs, loaded, api]);
+  }, [prefs, initialSource, savePrefs]);
 
   const setPref = <K extends keyof Prefs>(key: K, value: Prefs[K]) => setPrefs((p) => ({ ...p, [key]: value }));
 
   // ---------------------------------------------------------------- rendering
 
-  const renderPreview = useLatest<void>(async () => {
-    setBusy(true);
+  const previewRequest = useRef(0);
+  const previewTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const renderPreview = useLatest<number>(async (request) => {
+    const capture = captureRef.current;
+    if (!capture.info || request !== previewRequest.current || operation.current) return;
+    const viewport = vpRef.current;
+    const settings = settingsRef.current;
     try {
-      const r = await api.renderPreview(settingsRef.current, { ...vpRef.current, width: stageSize.current.w, height: stageSize.current.h });
-      if (r) {
-        setPreview({ url: r.url, width: r.width, height: r.height, ms: r.ms, view: r.view });
-        if (r.beforeUrl) setBefore(r.beforeUrl);
-        setPalette(r.palette);
-      }
-    } catch (e) { fail(e); } finally { setBusy(false); }
+      const r = await api.renderPreview(settings, {
+        ...viewport, width: stageSize.current.w, height: stageSize.current.h,
+      }, capture.info.revision);
+      if (!r || capture !== captureRef.current) return;
+      const { x, y, w, h, scale } = r.view;
+      const key = `${x},${y},${w},${h},${scale},${r.width},${r.height}`;
+      // Keep the original from a superseded result in case the next response omits it for the same crop.
+      if (r.beforeUrl) beforeCache.current = { key, url: r.beforeUrl };
+      if (request !== previewRequest.current) return;
+      setPreview({
+        ...r, zoom: viewport.zoom, auto: settings.mode === "indexed" && settings.paletteId === "auto",
+        beforeUrl: beforeCache.current?.key === key ? beforeCache.current.url : null,
+      });
+    } catch (e) {
+      if (request === previewRequest.current) fail(e);
+    } finally {
+      if (request === previewRequest.current) setBusy(false);
+    }
   });
 
-  const renderTiles = useLatest<void>(async () => {
+  const requestPreview = useCallback((delay = 0) => {
+    clearTimeout(previewTimer.current);
+    const request = ++previewRequest.current;
+    if (!captureRef.current.info || operation.current) return;
+    setBusy(true);
+    if (delay) previewTimer.current = setTimeout(() => renderPreview(request), delay);
+    else renderPreview(request);
+  }, [renderPreview]);
+
+  const tilesTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const tilesRequest = useRef(0);
+  const renderTiles = useLatest<number>(async (request) => {
+    const capture = captureRef.current;
+    if (!capture.info || request !== tilesRequest.current || operation.current) return;
     const st = settingsRef.current;
     const ids = ALGORITHMS.filter((a) => a.family === algorithmInfo(st.algorithm).family).map((a) => a.id);
     try {
-      const out = await api.renderTiles(st, ids);
-      setTiles((t) => ({ ...t, ...Object.fromEntries(out.map((o) => [o.id, o.url])) }));
+      const out = await api.renderTiles(st, ids, capture.info.revision);
+      if (request === tilesRequest.current) setTiles(Object.fromEntries(out.map((o) => [o.id, o.url])));
     } catch { /* tiles are decoration */ }
   });
 
-  const tilesTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const scheduleTiles = () => { clearTimeout(tilesTimer.current); tilesTimer.current = setTimeout(() => renderTiles(), 250); };
+  const requestTiles = useCallback((delay = 0) => {
+    clearTimeout(tilesTimer.current);
+    const request = ++tilesRequest.current;
+    if (!captureRef.current.info || operation.current) return;
+    if (delay) tilesTimer.current = setTimeout(() => renderTiles(request), delay);
+    else renderTiles(request);
+  }, [renderTiles]);
 
   /** Updates settings and re-renders the panel preview. */
-  const set = (patch: Partial<DitherSettings>) => {
-    // Compute synchronously: the render jobs below read settingsRef before React applies the update.
-    const next = { ...settingsRef.current, ...patch };
+  const updateSettings = (next: DitherSettings, tilesDelay?: number) => {
     settingsRef.current = next;
-    setPrefs((p) => ({ ...p, settings: next }));
-    renderPreview();
-    if (!("algorithm" in patch)) scheduleTiles();
+    setPrefs((p) => ({ ...p, settings: next, family: algorithmInfo(next.algorithm).family }));
+    requestPreview();
+    if (tilesDelay !== undefined) requestTiles(tilesDelay);
+  };
+  const set = (patch: Partial<DitherSettings>) => {
+    if (captureRef.current.pending || operation.current) return;
+    const current = settingsRef.current;
+    const next = normalizeSettings({ ...current, ...patch });
+    const changedFamily = algorithmInfo(next.algorithm).family !== algorithmInfo(current.algorithm).family;
+    const onlyPattern = Object.keys(patch).length === 1 && "algorithm" in patch;
+    updateSettings(next, changedFamily ? 0 : onlyPattern ? undefined : 250);
   };
   const slide = (key: keyof DitherSettings) => ({
     onChange: (v: number) => set({ [key]: v } as Partial<DitherSettings>),
@@ -142,61 +229,104 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
 
   // ---------------------------------------------------------------- document and source
 
-  const refreshStatus = useCallback(async () => {
-    try { setStatus(await api.getStatus(prefs.source)); } catch (e) { fail(e); }
-  }, [api, prefs.source]);
-
-  const reloadSource = useCallback(async () => {
+  const captureSource = useLatest<{ request: Capture; checkFor?: "current" | number }>(async ({ request, checkFor }) => {
+    if (request !== captureRef.current || operation.current) return;
+    let status: Status | null = null;
+    let info: Capture["info"] = null;
+    let error = "";
     try {
-      const info = await api.loadSource(prefs.source);
-      setSource(info);
-      setSourceError("");
-      const fit = { zoom: "fit" as Zoom, cx: null, cy: null };
-      vpRef.current = fit;
-      setVp(fit);
-      renderPreview();
-      renderTiles();
+      status = await api.getStatus(request.kind);
+      if (request !== captureRef.current) return;
+      if (status.ready) {
+        const loaded = await api.loadSource(request.kind, status.documentId);
+        if (typeof loaded.revision !== "number" || !Number.isSafeInteger(loaded.revision)) {
+          throw new Error("Photoshop didn't provide a source revision. Refresh the preview and try again.");
+        }
+        info = loaded;
+      } else if (status.hasDoc) {
+        error = "Run the document check to preview this source.";
+      }
     } catch (e) {
-      setSource(null);
-      setPreview(null);
-      setBefore(null);
-      setSourceError(errMsg(e));
+      error = errMsg(e);
     }
-  }, [api, prefs.source, renderPreview, renderTiles]);
+    if (request !== captureRef.current) return;
+    const current: Capture = { kind: request.kind, pending: false, info, status };
+    captureRef.current = current;
+    setCapture(current);
+    setSourceError(error);
+    if (status?.hasDoc && checkFor !== undefined && (checkFor === "current" || checkFor === status.documentId)) {
+      setDialog({ kind: "preflight", action: null });
+    }
+    requestPreview();
+    requestTiles();
+  });
+
+  const captureTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const refreshSource = useCallback((kind: Source, delay = 0, checkFor?: "current" | number) => {
+    clearTimeout(captureTimer.current);
+    clearTimeout(previewTimer.current);
+    clearTimeout(tilesTimer.current);
+    previewRequest.current++;
+    tilesRequest.current++;
+    const request: Capture = { kind, pending: true, info: null, status: null };
+    captureRef.current = request;
+    beforeCache.current = null;
+    const fit = { zoom: "fit" as const, cx: null, cy: null };
+    vpRef.current = fit;
+    setVp(fit);
+    setCapture(request);
+    setSourceError("");
+    setPreview(null);
+    setTiles({});
+    setBusy(false);
+    setMarked([]);
+    setDialog((current) => current?.kind === "preflight" || current?.kind === "hex" ? null : current);
+    if (operation.current) return;
+    if (delay) captureTimer.current = setTimeout(() => captureSource({ request, checkFor }), delay);
+    else captureSource({ request, checkFor });
+  }, [captureSource]);
 
   useEffect(() => {
-    if (!loaded) return;
-    refreshStatus();
-    reloadSource();
-  }, [loaded, refreshStatus, reloadSource]);
-
-  useEffect(() => {
-    let t: ReturnType<typeof setTimeout> | undefined;
-    const onChange = () => {
-      clearTimeout(t);
-      t = setTimeout(() => { refreshStatus(); reloadSource(); }, 300);
+    if (initialSource === null) return;
+    const onChange = () => refreshSource(captureRef.current.kind, 300);
+    const onProgress = (e: Event) => {
+      if (operation.current === "batch") setBatch((e as CustomEvent<{ done: number; total: number }>).detail);
     };
-    const onProgress = (e: Event) => setBatch((e as CustomEvent<{ done: number; total: number }>).detail);
     window.addEventListener("document-changed", onChange);
     window.addEventListener("batch-progress", onProgress);
-    return () => { clearTimeout(t); window.removeEventListener("document-changed", onChange); window.removeEventListener("batch-progress", onProgress); };
-  }, [refreshStatus, reloadSource]);
+    refreshSource(initialSource);
+    return () => {
+      clearTimeout(captureTimer.current);
+      clearTimeout(previewTimer.current);
+      clearTimeout(tilesTimer.current);
+      captureRef.current = { ...captureRef.current, pending: true, info: null, status: null };
+      previewRequest.current++;
+      tilesRequest.current++;
+      window.removeEventListener("document-changed", onChange);
+      window.removeEventListener("batch-progress", onProgress);
+    };
+  }, [initialSource, refreshSource]);
 
-  useEffect(() => { renderTiles(); }, [family, renderTiles]);
+  const changeSource = (kind: Source) => {
+    if (initialSource === null || operation.current || kind === captureRef.current.kind) return;
+    refreshSource(kind);
+    setPrefs((p) => ({ ...p, source: kind, output: outputRestriction(kind, p.output) ? "layer" : p.output }));
+  };
 
   // ---------------------------------------------------------------- preview navigation
 
   /** How many CSS pixels one document pixel takes up in the stage right now. */
   // Same formula the stage uses to draw the Fit view, converted to document pixels.
-  const fitScale = preview && source && vp.zoom === "fit"
-    ? fitStageScale(stageSize.current, preview.width, preview.height) * (preview.width / source.width)
+  const fitScale = preview?.zoom === "fit"
+    ? fitStageScale(stageSize.current, preview.width, preview.height) * preview.view.scale
     : null;
   const currentScale = vp.zoom === "fit" ? fitScale ?? 1 : vp.zoom;
 
   const navigate = (next: { zoom: Zoom; cx: number | null; cy: number | null }) => {
+    if (!captureRef.current.info || operation.current) return;
     vpRef.current = next;
     setVp(next);
-    renderPreview();
+    requestPreview();
   };
 
   /** Zooms to `zoom`, keeping the document point under (fx, fy) of the current image where it is. */
@@ -217,49 +347,88 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
     vp.zoom === "fit" ? undefined : zoomOutStep !== undefined && !fitsWhole(zoomOutStep) ? zoomOutStep : "fit";
 
   const pan = (dx: number, dy: number) => {
-    if (vp.zoom === "fit" || !preview) return;
+    if (vp.zoom === "fit" || !preview || preview.zoom !== vp.zoom) return;
     const v = preview.view;
     const cx = (vpRef.current.cx ?? v.x + v.w / 2) - dx / vp.zoom;
     const cy = (vpRef.current.cy ?? v.y + v.h / 2) - dy / vp.zoom;
     navigate({ zoom: vp.zoom, cx, cy });
   };
 
-  const resizeTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const onStageResize = (w: number, h: number) => {
     if (Math.abs(w - stageSize.current.w) < 2 && Math.abs(h - stageSize.current.h) < 2) return;
     stageSize.current = { w, h };
-    clearTimeout(resizeTimer.current);
-    resizeTimer.current = setTimeout(() => { if (vpRef.current.zoom !== "fit") renderPreview(); else setVp({ ...vpRef.current }); }, 150);
+    if (vpRef.current.zoom !== "fit") requestPreview(150);
+    else setVp({ ...vpRef.current });
   };
 
   // ---------------------------------------------------------------- apply
 
-  /** Renders the dither at full size and writes it as the chosen output, as one undo step. */
-  const apply = async (skipCheck = false) => {
-    if (!status?.hasDoc) { setToast({ message: "Open a document to start.", error: true }); return; }
-    const bad = status.checks.filter((c) => !c.ok);
-    if (!skipCheck && bad.length && (prefs.checkBeforeDither || !status.ready)) { setDialog({ kind: "preflight" }); return; }
-    if (!source) { setToast({ message: sourceError || "Nothing to dither yet.", error: true }); return; }
-    setWorking("Dithering…");
+  const runDither = async (action: DitherAction, skipCheck = false) => {
+    const { pending, kind, status, info } = captureRef.current;
+    if (operation.current || pending || !status?.hasDoc) return;
+    const restriction = outputRestriction(kind, prefs.output, action === "batch");
+    if (restriction) { fail(restriction); return; }
+    if (action === "batch" && (kind !== "layer" || status.selectedCount < 2)) return;
+    if (!status.ready || (!skipCheck && prefs.checkBeforeDither && status.checks.some((c) => !c.ok))) {
+      setDialog({ kind: "preflight", action });
+      return;
+    }
+    if (!info) { fail(sourceError || "Nothing to dither yet."); return; }
+    operation.current = action;
+    if (action === "batch") setBatch({ done: 0, total: status.selectedCount });
+    else setWorking("Dithering…");
     try {
-      const r = await api.applyDither(settingsRef.current, prefs.output);
-      setLastMs(r.ms);
-      if (r.message) setToast({ message: r.message });
-    } catch (e) { fail(e); } finally { setWorking(""); }
+      if (action === "batch") {
+        setToast({ message: await api.ditherSelected(settingsRef.current, prefs.output, info.revision) });
+      } else {
+        const r = await api.applyDither(settingsRef.current, prefs.output, info.revision);
+        setLastMs(r.ms);
+        if (r.message) setToast({ message: r.message });
+      }
+    } catch (e) {
+      fail(e);
+    } finally {
+      operation.current = null;
+      setBatch(null);
+      setWorking("");
+      refreshSource(captureRef.current.kind);
+    }
   };
 
-  const chooseOutput = (output: Output) => setPref("output", output);
-
-  const runBatch = async () => {
-    setBatch({ done: 0, total: status?.selectedCount ?? 0 });
-    try { setToast({ message: await api.ditherSelected(settingsRef.current, prefs.output) }); } catch (e) { fail(e); }
-    setBatch(null);
+  const chooseOutput = (output: Output) => {
+    if (operation.current || captureRef.current.pending || outputRestriction(captureRef.current.kind, output)) return;
+    setPref("output", output);
   };
 
-  const onKeyDown = (e: React.KeyboardEvent) => {
-    const tag = (e.target as HTMLElement).tagName;
-    if (tag === "INPUT" || tag === "SELECT" || dialog || menu) return;
-    if (e.key === "Enter") { e.preventDefault(); apply(); }
+  const fixIssue = async (id: Status["checks"][number]["id"]) => {
+    const { status, pending } = captureRef.current;
+    if (operation.current || pending || !status?.checks.some((c) => c.id === id && c.fixable && !c.ok)) return;
+    operation.current = "fix";
+    refreshSource(captureRef.current.kind);
+    setWorking("Fixing document…");
+    try {
+      await api.fixIssue(id, status.documentId);
+    } catch (e) {
+      fail(e);
+    } finally {
+      operation.current = null;
+      setWorking("");
+      refreshSource(captureRef.current.kind, 0, status.documentId);
+    }
+  };
+
+  const onKeyDownCapture = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+    const target = e.target as Element;
+    if (e.repeat || (dialog && !target.closest('[role="dialog"]')) || (menu && !target.closest('[role="menu"], [data-menu-toggle]'))) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    if (target === e.currentTarget && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      e.preventDefault();
+      void runDither("apply");
+    }
   };
 
   // ---------------------------------------------------------------- palette editing
@@ -267,9 +436,9 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
   const editablePalette = () => (s.paletteId === "custom" ? [...s.customColors] : [...palette]);
   const onSwatch = (index: number, how: "edit" | "mute" | "mark") => {
     const hex = palette[index];
+    if (!hex || captureRef.current.pending || operation.current) return;
     if (how === "mute") {
-      const muted = s.muted.includes(hex) ? s.muted.filter((m) => m !== hex) : [...s.muted, hex];
-      set({ muted });
+      set({ muted: togglePaletteMute(settingsRef.current.muted, palette, hex) });
     } else if (how === "mark") {
       setMarked((m) => (m.includes(index) ? m.filter((i) => i !== index) : [...m, index]));
     } else {
@@ -278,33 +447,49 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
   };
   const mergeMarked = () => {
     const colors = editablePalette();
-    const rgb = marked.map((i) => parseHex(colors[i])!).filter(Boolean);
+    const indices = marked.filter((index) => index < colors.length);
+    if (indices.length < 2) return;
+    const rgb = indices.map((i) => parseHex(colors[i])!);
     const avg = toHex([0, 1, 2].map((c) => rgb.reduce((a, x) => a + x[c], 0) / rgb.length));
-    const next = colors.filter((_, i) => !marked.includes(i));
-    next.splice(Math.min(...marked), 0, avg);
+    const next = colors.filter((_, i) => !indices.includes(i));
+    next.splice(Math.min(...indices), 0, avg);
     setMarked([]);
     set({ paletteId: "custom", customColors: next });
   };
   const tidyPalette = () => {
-    const next = mergeNearDuplicates(editablePalette().map((h) => parseHex(h)!), 40).map((c) => toHex(c));
+    const colors = editablePalette();
+    if (!colors.length) return;
+    const next = mergeNearDuplicates(colors.map((h) => parseHex(h)!), 40).map((c) => toHex(c));
+    setMarked([]);
     set({ paletteId: "custom", customColors: next });
     setToast({ message: `Merged near-duplicates: ${palette.length} → ${next.length} colors.` });
   };
   const importPalette = async (fromImage: boolean) => {
+    if (captureRef.current.pending || operation.current) return;
     try {
       const colors = fromImage ? await api.importPaletteFromImage(s.autoColors) : await api.importPaletteFile();
-      if (colors.length) { set({ paletteId: "custom", customColors: colors, muted: [] }); setToast({ message: `Imported ${colors.length} colors.` }); }
+      if (!colors.length) return;
+      const customColors = normalizePaletteColors(colors);
+      if (!customColors.length) throw new Error("No valid colors found.");
+      setMarked([]);
+      // Opening a file in Photoshop can invalidate the document preview during import.
+      updateSettings(normalizeSettings({ ...settingsRef.current, paletteId: "custom", customColors, muted: [] }), 0);
+      setToast({ message: `Imported ${customColors.length} colors.` });
     } catch (e) { fail(e); }
   };
 
   // ---------------------------------------------------------------- presets
 
+  const setUserPresets = (presets: Preset[]) => {
+    checkPresetLibrary(presets);
+    presetsRef.current = presets;
+    setPref("presets", presets);
+  };
+
   const applyPreset = (p: Preset) => {
-    const next = { ...DEFAULT_SETTINGS, ...p.settings, levels: { ...DEFAULT_SETTINGS.levels, ...(p.settings.levels || {}) } };
-    settingsRef.current = next;
-    setPrefs((pr) => ({ ...pr, settings: next, family: algorithmInfo(next.algorithm).family }));
-    renderPreview();
-    renderTiles();
+    if (captureRef.current.pending || operation.current) return;
+    setMarked([]);
+    updateSettings(normalizeSettings(p.settings), 0);
   };
   const exportPresets = async () => {
     try { setToast({ message: await api.exportPresetsFile(JSON.stringify({ ditherkitPresets: 1, presets: prefs.presets }, null, 2)) }); } catch (e) { fail(e); }
@@ -312,26 +497,29 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
   const importPresets = async () => {
     try {
       const text = await api.importPresetsFile();
-      if (!text) return;
-      const parsed = JSON.parse(text);
-      const list: Preset[] = (parsed.presets || []).filter((p: Preset) => p && p.name && p.settings);
-      setPref("presets", [...prefs.presets.filter((p) => !list.some((q) => q.name === p.name)), ...list]);
-      setToast({ message: `Imported ${list.length} preset${list.length === 1 ? "" : "s"}.` });
-    } catch (e) { fail(new Error(`That file isn't a Ditherkit preset file. (${errMsg(e)})`)); }
+      if (text === null) return;
+      const { presets, skipped } = parsePresetFile(text);
+      setUserPresets(mergeUserPresets(presetsRef.current, presets));
+      const message = `Imported ${presets.length} preset${presets.length === 1 ? "" : "s"}.`;
+      setToast({ message: skipped ? `${message} Skipped ${skipped} invalid ${skipped === 1 ? "entry" : "entries"}.` : message });
+    } catch (e) { fail(`Couldn't import presets. ${errMsg(e)}`); }
   };
 
   // ---------------------------------------------------------------- menus
 
   const presetsMenu: MenuItem[] = [
     { kind: "label", label: "Built in" },
-    ...BUILT_IN_PRESETS.map((p): MenuItem => ({ kind: "item", label: p.name, onSelect: () => applyPreset(p) })),
+    ...BUILT_IN_PRESETS.map((p): MenuItem => ({ kind: "item", label: p.name, disabled: refreshing, onSelect: () => applyPreset(p) })),
     ...(prefs.presets.length ? [{ kind: "label", label: "Yours" } as MenuItem] : []),
-    ...prefs.presets.map((p): MenuItem => ({ kind: "item", label: p.name, onSelect: () => applyPreset(p) })),
+    ...prefs.presets.map((p): MenuItem => ({ kind: "item", label: p.name, disabled: refreshing, onSelect: () => applyPreset(p) })),
     { kind: "divider" },
     { kind: "item", label: "Save current as preset…", onSelect: () => setDialog({ kind: "preset", name: "" }) },
     { kind: "item", label: "Import presets…", onSelect: importPresets },
     { kind: "item", label: "Export presets…", disabled: !prefs.presets.length, onSelect: exportPresets },
-    { kind: "item", label: "Manage presets…", disabled: !prefs.presets.length, onSelect: () => setDialog({ kind: "manage", names: prefs.presets.map((p) => p.name) }) },
+    { kind: "item", label: "Manage presets…", disabled: !prefs.presets.length, onSelect: () => {
+      const presets = presetsRef.current;
+      setDialog({ kind: "manage", presets, names: presets.map(({ name }) => name) });
+    } },
   ];
   const settingsMenu: MenuItem[] = [
     { kind: "label", label: "Appearance" },
@@ -339,18 +527,27 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
     { kind: "item", label: "Photoshop", checked: prefs.appearance === "photoshop", onSelect: () => setPref("appearance", "photoshop") },
     { kind: "divider" },
     { kind: "item", label: "Check document before dithering", checked: prefs.checkBeforeDither, onSelect: () => setPref("checkBeforeDither", !prefs.checkBeforeDither) },
-    { kind: "item", label: "Run document check", onSelect: async () => { await refreshStatus(); setDialog({ kind: "preflight" }); } },
-    { kind: "item", label: "Refresh preview", onSelect: () => { refreshStatus(); reloadSource(); } },
-    { kind: "item", label: "Reset all settings", onSelect: () => applyPreset({ name: "Default", settings: {} }) },
+    { kind: "item", label: "Run document check", disabled: !status?.hasDoc || !!working || !!batch, onSelect: () => {
+      if (!operation.current) refreshSource(captureRef.current.kind, 0, "current");
+    } },
+    { kind: "item", label: "Refresh preview", disabled: !!working || !!batch, onSelect: () => {
+      if (!operation.current) refreshSource(captureRef.current.kind);
+    } },
+    { kind: "item", label: "Reset all settings", disabled: refreshing || !!working || !!batch, onSelect: () => applyPreset({ name: "Default", settings: {} }) },
   ];
   const outputInfo = OUTPUTS.find((o) => o.id === prefs.output)!;
-  const canBatch = (status?.selectedCount ?? 0) > 1 && prefs.source === "layer" && !batch;
+  const canBatch = status && status.selectedCount > 1 && prefs.source === "layer" && !working && !batch;
+  const batchRestriction = outputRestriction(prefs.source, prefs.output, true);
+  const canDither = status?.hasDoc && (source || !status.ready);
   const outputMenu: MenuItem[] = [
     { kind: "label", label: "Dither as" },
-    ...OUTPUTS.map((o): MenuItem => ({ kind: "item", label: o.label, hint: o.detail, checked: prefs.output === o.id, onSelect: () => chooseOutput(o.id) })),
+    ...OUTPUTS.map((o): MenuItem => {
+      const restriction = outputRestriction(prefs.source, o.id);
+      return { kind: "item", label: o.label, hint: restriction ?? o.detail, disabled: refreshing || !!restriction, checked: prefs.output === o.id, onSelect: () => chooseOutput(o.id) };
+    }),
     ...(canBatch ? [
       { kind: "divider" } as MenuItem,
-      { kind: "item", label: `Dither all ${status!.selectedCount} selected layers`, hint: prefs.output === "png" ? "not for PNG" : outputInfo.label, disabled: prefs.output === "png", onSelect: runBatch } as MenuItem,
+      { kind: "item", label: `Dither all ${status.selectedCount} selected layers`, hint: batchRestriction ?? outputInfo.label, disabled: !!batchRestriction || !canDither, onSelect: () => runDither("batch") } as MenuItem,
     ] : []),
   ];
 
@@ -359,27 +556,32 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
   const open = (key: string) => prefs.open[key] !== false;
   const toggle = (key: string) => setPref("open", { ...prefs.open, [key]: !open(key) });
   const familyAlgorithms = ALGORITHMS.filter((a) => a.family === family);
-  const statusLeft = working || (batch ? `Dithering ${batch.done} of ${batch.total} layers` : status?.hasDoc ? `${status.layerName || status.docName}` : "No document open");
+  const statusLeft = working || (batch ? `Dithering ${batch.done} of ${batch.total} layers` : refreshing ? "Refreshing source…" : status?.hasDoc ? status.layerName || status.docName : "No document open");
   const statusRight = status?.hasDoc ? status.summary : "";
-  const statusTone = status && status.hasDoc && !status.ready ? "warn" : status?.checks.every((c) => c.ok) ? "ok" : undefined;
+  const statusTone = status?.hasDoc ? (status.checks.every((c) => c.ok) ? "ok" : "warn") : undefined;
+  const limited = preview && preview.view.scale < 1 && (
+    preview.zoom !== "fit" || fitStageScale(stageSize.current, preview.width, preview.height) > 1
+  );
+  const angles = ANGLES.includes(s.angle) ? ANGLES : [...ANGLES, s.angle].sort((a, b) => a - b);
+  const editingDisabled = refreshing || !!working || !!batch;
 
   return (
-    <Panel theme={theme} tone={tone} onKeyDown={onKeyDown}>
+    <Panel theme={theme} tone={tone} onKeyDownCapture={onKeyDownCapture}>
       <PluginHeader
         name="Ditherkit"
         version={VERSION}
-        actions={<button className="wb-btn icon" data-menu-toggle aria-label="Settings" title="Settings" onClick={() => setMenu(menu === "settings" ? null : "settings")}><SettingsIcon /></button>}
+        actions={<button className="wb-btn icon" data-menu-toggle aria-label="Settings" title="Settings" disabled={initialSource === null} onClick={() => setMenu(menu === "settings" ? null : "settings")}><SettingsIcon /></button>}
       />
       {menu === "settings" && <Menu items={settingsMenu} onClose={() => setMenu(null)} style={{ right: 10, top: 40, maxHeight: "75%", overflowY: "auto" }} />}
 
       <PreviewStage
         after={preview?.url ?? null}
-        before={before}
+        before={preview?.beforeUrl ?? null}
         width={preview?.width ?? 0}
         height={preview?.height ?? 0}
-        scale={vp.zoom === "fit" ? null : vp.zoom}
+        scale={preview && preview.zoom !== "fit" ? preview.zoom / preview.view.scale : null}
         busy={busy}
-        empty={sourceError || "Select a layer to preview"}
+        empty={sourceError || (refreshing ? "Refreshing source…" : "Select a layer to preview")}
         onZoomAt={(dir, fx, fy) => {
           const target = dir > 0 ? zoomIn : zoomOutTarget;
           if (target !== undefined) zoomTo(target, { fx, fy });
@@ -390,20 +592,20 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
         onResize={onStageResize}
       />
       <StageBar
-        info={source ? `${source.name} · ${source.width}×${source.height}` : status?.hasDoc ? "No preview" : "No document"}
+        info={source ? `${limited ? "Limited preview · " : ""}${source.name} · ${source.width}×${source.height}` : refreshing || status?.hasDoc ? "No preview" : "No document"}
         zoomLabel={`${Math.round(currentScale * 100)}%`}
         fit={vp.zoom === "fit"}
-        canZoomIn={!!source && zoomIn !== undefined}
-        canZoomOut={!!source && zoomOutTarget !== undefined}
+        canZoomIn={!!preview && !editingDisabled && zoomIn !== undefined}
+        canZoomOut={!!preview && !editingDisabled && zoomOutTarget !== undefined}
         onZoomIn={() => zoomIn !== undefined && zoomTo(zoomIn, { fx: 0.5, fy: 0.5 })}
         onZoomOut={() => zoomOutTarget !== undefined && zoomTo(zoomOutTarget, { fx: 0.5, fy: 0.5 })}
         onFit={() => zoomTo("fit")}
       />
       <div className="wb-toolrow" ref={toolrow}>
-        <div className="src">
-          <Tabs items={SOURCES} value={prefs.source} onChange={(v) => setPref("source", v)} />
+        <div className="src" inert={initialSource === null || !!working || !!batch}>
+          <Tabs items={SOURCES} value={prefs.source} onChange={changeSource} />
         </div>
-        <button className="wb-btn" data-menu-toggle onClick={() => setMenu(menu === "presets" ? null : "presets")} aria-haspopup="menu" aria-expanded={menu === "presets"}>
+        <button className="wb-btn" data-menu-toggle disabled={initialSource === null || !!working || !!batch} onClick={() => setMenu(menu === "presets" ? null : "presets")} aria-haspopup="menu" aria-expanded={menu === "presets"}>
           <PresetsIcon /> Presets <ChevronDownIcon />
         </button>
       </div>
@@ -412,7 +614,7 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
           style={{ right: 12, top: (toolrow.current ? toolrow.current.offsetTop + toolrow.current.offsetHeight + 4 : 300), maxHeight: "55%", overflowY: "auto" }} />
       )}
 
-      <div className="wb-scroll">
+      <div className="wb-scroll" inert={editingDisabled}>
         <Section title="Pattern" summary={sum.pattern} open={open("pattern")} onToggle={() => toggle("pattern")}>
           <Tabs grid items={FAMILIES.map((f) => ({ id: f.id, label: f.name }))} value={family}
             onChange={(f) => { const first = ALGORITHMS.find((a) => a.family === f)!; set({ algorithm: first.id }); }} />
@@ -429,7 +631,7 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
           {CELL_FAMILIES.includes(family) && <Slider label="Cell" value={s.scale} min={2} max={64} format={(v) => `${v} px`} {...slide("scale")} />}
           {family === "halftone" && (
             <Select label="Angle" value={String(s.angle)} onChange={(v) => set({ angle: parseFloat(v) })}
-              options={["0", "15", "22.5", "45", "75", "90"].map((v) => ({ value: v, label: `${v}°` }))} />
+              options={angles.map((v) => ({ value: String(v), label: `${v}°` }))} />
           )}
           {(s.algorithm === "white-noise" || s.algorithm === "xerox") && (
             <div className="wb-row"><label>Seed</label><span className="wb-grow wb-mono">{s.seed}</span>
@@ -448,7 +650,11 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
                 <ColorField label="Light color" value={s.light} onChange={(light) => set({ light })} />
               </div>
               <div className="wb-row"><label /><button className="wb-btn small" onClick={async () => {
-                try { const c = await api.getSwatchColors(); set({ dark: c.foreground, light: c.background }); } catch (e) { fail(e); }
+                const capture = captureRef.current;
+                try {
+                  const c = await api.getSwatchColors();
+                  if (capture === captureRef.current) set({ dark: c.foreground, light: c.background });
+                } catch (e) { if (capture === captureRef.current) fail(e); }
               }}>Use foreground / background</button></div>
               {s.mode === "tone" && <Slider label="Steps" value={s.steps} min={2} max={16} {...slide("steps")} />}
             </>
@@ -461,11 +667,11 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
                   ...(s.customColors.length ? [{ value: "custom", label: `Custom · ${s.customColors.length}` }] : []),
                   ...PALETTES.map((p) => ({ value: p.id, label: `${p.name} · ${p.colors.length}` })),
                 ]} />
-              {s.paletteId === "auto" && <Slider label="Colors" value={s.autoColors} min={2} max={64} {...slide("autoColors")} />}
+              {s.paletteId === "auto" && <Slider label="Colors" value={s.autoColors} min={2} max={MAX_AUTO_COLORS} {...slide("autoColors")} />}
               <SwatchStrip
                 swatches={palette.map((hex, i) => ({ hex, muted: s.muted.includes(hex), marked: marked.includes(i) }))}
                 onSwatch={onSwatch}
-                onAdd={() => setDialog({ kind: "hex", index: -1, value: "#808080" })}
+                onAdd={palette.length < MAX_PALETTE_COLORS ? () => setDialog({ kind: "hex", index: -1, value: "#808080" }) : undefined}
               />
               <div className="wb-hint">Click to edit · Alt-click to mute · Shift-click to mark for merging</div>
               <div className="wb-row" style={{ flexWrap: "wrap", gap: 4 }}>
@@ -495,7 +701,7 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
         <Section title="Scale and edges" summary={sum.scale} open={open("scale")} onToggle={() => toggle("scale")}>
           <Slider label="Pixel size" value={s.pixelSize} min={1} max={32} format={(v) => `${v} px`} {...slide("pixelSize")} />
           <Select label="Print at" value={String(s.dpi)} onChange={(v) => set({ dpi: parseInt(v, 10) })}
-            options={[{ value: "0", label: "Document pixels" }, ...[72, 100, 150, 200, 300].map((d) => ({ value: String(d), label: `${d} ppi dots` }))]} />
+            options={PRINT_RESOLUTIONS.map((d) => ({ value: String(d), label: d ? `${d} ppi dots` : "Document pixels" }))} />
           <div className="wb-row"><label>Edges</label><div className="wb-grow"><Tabs items={EDGES} value={s.edge} onChange={(edge) => set({ edge })} /></div></div>
           {s.edge !== "crisp" && s.pixelSize < 2 && <div className="wb-hint" style={{ margin: "-4px 0 6px 70px" }}>Edges apply when pixel size is 2 or more.</div>}
           {s.edge === "rounded" && <Slider label="Bleed" value={s.bleed} min={-100} max={100} {...slide("bleed")} />}
@@ -508,16 +714,16 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
 
       <footer className="wb-foot">
         {batch && <Progress value={batch.total ? batch.done / batch.total : 0} />}
-        <StatusLine left={lastMs !== null && !working && !batch ? `${statusLeft} · last ${(lastMs / 1000).toFixed(2)} s` : statusLeft} right={statusRight} tone={statusTone} />
+        <StatusLine left={lastMs !== null && !editingDisabled && status?.hasDoc ? `${statusLeft} · last ${(lastMs / 1000).toFixed(2)} s` : statusLeft} right={statusRight} tone={statusTone} />
         <div className="wb-actions">
           {batch ? (
-            <button className="wb-btn" onClick={() => api.stopBatch()}>Stop</button>
+            <button className="wb-btn" onClick={() => { void api.stopBatch().catch(fail); }}>Stop</button>
           ) : (
             <div className="wb-split-btn wide">
-              <button className="wb-btn primary" disabled={!!working || !status?.hasDoc} onClick={() => apply()} title={`Dither as ${outputInfo.label.toLowerCase()} (Enter)`}>
+              <button className="wb-btn primary" disabled={editingDisabled || !canDither} onClick={() => runDither("apply")} title={`Dither as ${outputInfo.label.toLowerCase()} (Enter)`}>
                 Dither <span className="wb-kbd">{outputInfo.label}</span>
               </button>
-              <button className="wb-btn primary" data-menu-toggle aria-label="Choose output" disabled={!!working} onClick={() => setMenu(menu === "output" ? null : "output")}><ChevronDownIcon /></button>
+              <button className="wb-btn primary" data-menu-toggle aria-label="Choose output" disabled={editingDisabled} onClick={() => setMenu(menu === "output" ? null : "output")}><ChevronDownIcon /></button>
             </div>
           )}
         </div>
@@ -530,7 +736,10 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
         <Dialog title="Document check" onClose={() => setDialog(null)} buttons={
           <>
             <button className="wb-btn small" onClick={() => setDialog(null)}>Close</button>
-            {status.ready && <button className="wb-btn small primary" onClick={() => { setDialog(null); apply(true); }}>Dither anyway</button>}
+            {status.ready && source && dialog.action && <button className="wb-btn small primary" onClick={() => {
+              setDialog(null);
+              if (dialog.action) void runDither(dialog.action, true);
+            }}>{dialog.action === "batch" ? "Dither selected anyway" : "Dither anyway"}</button>}
           </>
         }>
           <p>{status.ready ? "This document can be dithered. Fixing the items below gives more accurate colors." : "Fix the items below before dithering."}</p>
@@ -539,9 +748,7 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
               <div className="check" key={c.id}>
                 <span>{c.label}</span>
                 {c.ok ? <span className="st ok">✓</span> : c.fixable ? (
-                  <button className="wb-btn small" onClick={async () => {
-                    try { await api.fixIssue(c.id); await refreshStatus(); reloadSource(); } catch (e) { fail(e); }
-                  }}>{c.id === "mode" ? "Convert to RGB" : c.id === "bits" ? "Convert to 8-bit" : "Convert to sRGB"}</button>
+                  <button className="wb-btn small" onClick={() => fixIssue(c.id)}>{c.id === "mode" ? "Convert to RGB" : c.id === "bits" ? "Convert to 8-bit" : "Convert to sRGB"}</button>
                 ) : <span className="st bad">✕</span>}
               </div>
             ))}
@@ -577,25 +784,26 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
           <>
             <button className="wb-btn small" onClick={() => setDialog(null)}>Cancel</button>
             <button className="wb-btn small primary" onClick={() => {
-              // names[i] is the edited name of prefs.presets[i], or "" when deleted.
-              const kept = prefs.presets.flatMap((p, i) =>
-                dialog.names[i] === "" ? [] : [{ ...p, name: dialog.names[i].trim() || p.name }]);
-              const removed = prefs.presets.length - kept.length;
-              setPref("presets", kept);
-              setDialog(null);
-              if (removed) setToast({ message: `Deleted ${removed} preset${removed === 1 ? "" : "s"}.` });
+              try {
+                if (presetsRef.current !== dialog.presets) throw new Error("The preset list changed. Reopen Manage Presets and try again.");
+                const kept = renameUserPresets(dialog.presets, dialog.names);
+                const removed = dialog.presets.length - kept.length;
+                setUserPresets(kept);
+                setDialog(null);
+                if (removed) setToast({ message: `Deleted ${removed} preset${removed === 1 ? "" : "s"}.` });
+              } catch (e) { fail(e); }
             }}>Done</button>
           </>
         }>
           <p>Rename a preset by editing its name. Built-in presets can't be changed.</p>
           <div className="wb-preset-list">
-            {prefs.presets.map((p, i) => dialog.names[i] === "" ? null : (
-              <div className="wb-preset-row" key={p.name}>
+            {dialog.presets.map((p, i) => dialog.names[i] === "" ? null : (
+              <div className="wb-preset-row" key={i}>
                 <input type="text" value={dialog.names[i]} aria-label={`Name of ${p.name}`}
-                  onChange={(e) => setDialog({ kind: "manage", names: dialog.names.map((n, j) => (j === i ? e.target.value || " " : n)) })}
+                  onChange={(e) => setDialog({ ...dialog, names: dialog.names.map((n, j) => (j === i ? e.target.value || " " : n)) })}
                   onKeyDown={(e) => e.stopPropagation()} />
                 <button className="wb-btn small danger" aria-label={`Delete ${p.name}`}
-                  onClick={() => setDialog({ kind: "manage", names: dialog.names.map((n, j) => (j === i ? "" : n)) })}>Delete</button>
+                  onClick={() => setDialog({ ...dialog, names: dialog.names.map((n, j) => (j === i ? "" : n)) })}>Delete</button>
               </div>
             ))}
             {dialog.names.every((n) => n === "") && <p className="wb-hint">All your presets will be deleted.</p>}
@@ -609,7 +817,9 @@ export function App({ api }: { api: DitherkitAPI }): ReactElement {
             <button className="wb-btn small" onClick={() => setDialog(null)}>Cancel</button>
             <button className="wb-btn small primary" disabled={!dialog.name.trim()} onClick={() => {
               const name = dialog.name.trim();
-              setPref("presets", [...prefs.presets.filter((p) => p.name !== name), { name, settings: { ...s } }]);
+              try {
+                setUserPresets(mergeUserPresets(presetsRef.current, [{ name, settings: { ...s } }]));
+              } catch (e) { fail(e); return; }
               setDialog(null);
               setToast({ message: `Saved preset “${name}”.` });
             }}>Save</button>

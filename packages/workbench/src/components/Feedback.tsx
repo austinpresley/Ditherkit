@@ -52,10 +52,20 @@ export interface DialogProps {
 }
 
 export function Dialog({ title, children, buttons, onClose }: DialogProps): ReactElement {
+  const dialog = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = dialog.current;
+    if (!el || el.contains(document.activeElement)) return;
+    const previous = document.activeElement;
+    el.focus();
+    return () => {
+      if (previous instanceof HTMLElement && (document.activeElement === document.body || el.contains(document.activeElement))) previous.focus();
+    };
+  }, []);
   return (
     <div className="wb-scrim" onPointerDown={(e) => e.target === e.currentTarget && onClose()}
       onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); onClose(); } }}>
-      <div className="wb-dialog" role="dialog" aria-label={title}>
+      <div className="wb-dialog" ref={dialog} role="dialog" aria-label={title} tabIndex={-1}>
         <h3>{title}</h3>
         {children}
         <div className="buttons">{buttons}</div>

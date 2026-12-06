@@ -13,5 +13,6 @@ export default defineConfig({
   },
   build: {
     outDir: "../public/webview-ui",
+    emptyOutDir: true,
   },
 });

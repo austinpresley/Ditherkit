@@ -11,7 +11,8 @@ Run these from this folder, or from the repo root with `pnpm --filter ditherkit 
 | `pnpm dev` | Rebuild on change and reload the plugin in Photoshop |
 | `pnpm build` | Build once into `dist/` |
 | `pnpm ccx` | Package an installable `.ccx` into `ccx/` |
-| `pnpm harness` | Run the panel in a browser against a fake Photoshop |
+| `pnpm harness` | Run the panel at `http://localhost:5181/harness.html` against a fake Photoshop |
+| `pnpm test` | Run the plugin tests locally |
 | `pnpm typecheck` | Typecheck the plugin and the panel |
 | `pnpm icons` | Regenerate the icons in `public/icons` |
 
@@ -19,15 +20,17 @@ Run these from this folder, or from the repo root with `pnpm --filter ditherkit 
 
 | Path | What it does |
 | --- | --- |
-| `src/api/photoshop.ts` | Everything that touches Photoshop: reading pixels, previews, applying the dither as each output type, batch, document fixes, palette and preset files. The panel can call every function exported here. |
+| `src/api/photoshop.ts` | Photoshop previews, document edits, batch operations, and palette and preset files |
 | `src/shared/settings.ts` | Settings, presets and output types, shared by the plugin side and the panel |
 | `src/main.tsx` | Hosts the panel's webview and forwards Photoshop events to it |
 | `webview-ui/src/main-webview.tsx` | The panel UI, built from [Workbench](../packages/workbench) components |
 | `webview-ui/src/harness/` | The browser harness and its fake Photoshop |
 | `uxp.config.ts` | Plugin manifest: id, panel size, permissions |
 
-The two sides talk through Bolt UXP's Comlink bridge, so everything passed between them has to be plain data. The panel never receives full-size pixels, only PNG previews and numbers.
+The host and panel exchange plain data through the UXP WebView bridge. The panel receives PNG previews and rendering metadata. Full-size pixels stay on the host.
 
 ## Things that only work inside Photoshop
 
-The harness covers the panel, but these need a real document to test: each output type (especially color layers, layer masks and PNG export) and the document fixes. Each Dither writes what it did to `ditherkit-debug.log` in the plugin's data folder (on macOS, `~/Library/Application Support/Adobe/UXP/PluginsStorage/PHSP/<version>/Developer/com.andrei.ditherkit/PluginData`), which is the quickest way to see where something went wrong.
+Use disposable PSDs to verify layer, mask, and color output, PNG export, batch Stop, and the document conversions in Photoshop. Include an offset transparent layer, a layer with an existing mask, and a large photo. Verify that a failed or cancelled write preserves the original and that a completed source-document edit can be undone in one step.
+
+On macOS, look for `ditherkit-debug.log` under `~/Library/Application Support/Adobe/UXP/PluginsStorage/PHSP`. The packaged plugin ID is `com.andrei.ditherkit_ps` and the UXP Developer Tools build uses `com.andrei.ditherkit`. For a Photoshop process crash, collect the Photoshop version, the action in progress, and the matching report from `~/Library/Logs/DiagnosticReports`.
