@@ -1,47 +1,42 @@
-import * as Comlink from "comlink";
+import { id } from "../../uxp.config";
+import { bridgeMethods, connectGuest, type BridgeMethod } from "../../src/shared/webview-bridge";
+import type { DitherkitAPI } from "./api-types";
+import { batchProgress, documentChanged, updateColorScheme } from "./webview-api";
 
-import type { API } from "../../src/api/api";
-import { updateColorScheme } from "./webview-api";
+type UXPHost = { postMessage(data: object): void };
 
-interface UXPWebviewWindow extends Window {
-  uxpHost: {
-    postMessage: (msg: any) => void;
-    addEventListener: (type: string, handler: Function) => void;
-    removeEventListener: (type: string, handler: Function) => void;
-  };
-}
-declare var window: UXPWebviewWindow;
+// Bolt appends "_ps" to the manifest ID in a Photoshop CCX.
+export function initWebview(options: { onReady(): void; onTimeout(): void }) {
+  const host = (window as Window & { uxpHost?: UXPHost }).uxpHost;
+  if (!host) return;
 
-const hostEndpoint = {
-  postMessage: (msg: any) => window.uxpHost.postMessage(msg),
-  addEventListener: (type: string, handler: Function) => {
-    window.uxpHost.addEventListener("message", handler);
-  },
-  removeEventListener: (type: string, handler: Function) => {
-    window.uxpHost.removeEventListener("message", handler);
-  },
-};
-
-export const initWebview = (webviewAPI: object): { page: string; api: API } => {
-  const page =
-    new URL(location.href).searchParams.get("page") ||
-    location.href.split("/").pop()!.replace(".html", "");
-  console.log("initWebview called", webviewAPI);
-  const endpoint = Comlink.windowEndpoint(hostEndpoint);
-  // const endpoint = Comlink.windowEndpoint(hostEndpoint, window);
-  const comlinkAPI = Comlink.wrap(endpoint);
-  Comlink.expose(webviewAPI, endpoint);
-  //@ts-ignore
-  const api = comlinkAPI.api as API;
-  // update color scheme on load
-  api.getColorScheme().then((scheme) => {
-    updateColorScheme(scheme);
+  const bridge = connectGuest({
+    window,
+    source: host,
+    acceptsOrigin: (origin) => origin === id || origin === `${id}_ps`,
+    postMessage: (data) => host.postMessage(data),
+  }, {
+    ...options,
+    onEvent(name, args) {
+      if (name === "updateColorScheme") updateColorScheme(args[0] as Parameters<typeof updateColorScheme>[0]);
+      if (name === "documentChanged" && typeof args[0] === "string") documentChanged(args[0]);
+      if (name === "batchProgress" && typeof args[0] === "number" && typeof args[1] === "number") {
+        batchProgress(args[0], args[1]);
+      }
+    },
   });
-  return { api, page };
-};
 
-// basic way to send a message
-// const sendMessage = () => window.uxpHost.postMessage({ type: "message", text: "msg" },"*");
+  const api = Object.fromEntries(
+    (Object.keys(bridgeMethods) as BridgeMethod[]).map((method) => [
+      method,
+      (...args: unknown[]) => {
+        const reply = bridge.request(method, args);
+        // Some UI calls are fire-and-forget. Callers that await still receive the error.
+        void reply.catch(() => {});
+        return reply;
+      },
+    ]),
+  ) as unknown as DitherkitAPI;
 
-// basic way to get a message
-// window.addEventListener("message", (e) => console.log(e));
+  return { api, dispose: bridge.dispose };
+}

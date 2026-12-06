@@ -10,19 +10,20 @@ const extraPrefs: UXP_Config_Extra = {
   debugger: "udt",
 };
 
-export const id = "com.andrei.ditherkit"; 
-const name = "Ditherkit"; 
+export const id = "com.andrei.ditherkit";
+const name = "Ditherkit";
 
 const manifest: UXP_Manifest = {
   id,
   name,
   version,
   main: "index.html",
-  manifestVersion: 6,
+  manifestVersion: 5,
   host: [
     {
       app: "PS",
-      minVersion: "25.0.0",
+      // This Photoshop release includes Adobe's WebView visibility crash fix.
+      minVersion: "26.11.0",
     },
   ],
   entrypoints: [
@@ -57,17 +58,11 @@ const manifest: UXP_Manifest = {
   requiredPermissions: {
     // File pickers for palettes, presets and PNG export.
     localFileSystem: "request",
-    network: {
-      domains: [
-        `ws://localhost:${extraPrefs.hotReloadPort}`, // hot reload in dev
-        `http://localhost:${extraPrefs.webviewReloadPort}`, // webview dev server
-      ],
-    },
     webview: {
       allow: "yes",
       allowLocalRendering: "yes",
-      domains: "all",
-      enableMessageBridge: "localAndRemote",
+      domains: [],
+      enableMessageBridge: "localOnly",
     },
   },
   icons: [

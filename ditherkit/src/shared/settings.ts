@@ -1,7 +1,7 @@
 // Settings shared by the panel (webview) and the Photoshop side (UXP). Everything here is plain data
 // so it crosses the postMessage bridge unchanged.
 import {
-  DEFAULT_LEVELS, PALETTES, algorithmInfo, parseHex,
+  ALGORITHMS, DEFAULT_LEVELS, FAMILIES, PALETTES, algorithmInfo, parseHex, toHex,
   type ColorMode, type EdgeStyle, type Family, type Levels, type RenderOptions, type RGB,
 } from "@andreihuyoa/dither-engine";
 
@@ -133,6 +133,202 @@ export const OUTPUTS: { id: Output; label: string; detail: string }[] = [
   { id: "document", label: "New document", detail: "Same size and resolution" },
   { id: "png", label: "PNG file", detail: "Saved where you choose" },
 ];
+
+export const PRINT_RESOLUTIONS = [0, 72, 100, 150, 200, 300] as const;
+export const MAX_PALETTE_COLORS = 256;
+export const MAX_AUTO_COLORS = 64;
+const MAX_PRESETS = 512;
+const MAX_PRESET_LIBRARY_BYTES = 1024 * 1024;
+const ALGORITHM_IDS = ALGORITHMS.map(({ id }) => id);
+const PALETTE_IDS = ["auto", "custom", ...PALETTES.map(({ id }) => id)];
+const FAMILY_IDS = FAMILIES.map(({ id }) => id);
+const OUTPUT_IDS = OUTPUTS.map(({ id }) => id);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function oneOf<T extends string | number>(value: unknown, choices: readonly T[], fallback: T): T {
+  return choices.find((choice) => choice === value) ?? fallback;
+}
+
+function bounded(value: unknown, min: number, max: number, fallback: number, integer = true): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, integer ? Math.round(value) : value));
+}
+
+function bool(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback;
+}
+
+function hex(value: unknown): string | undefined {
+  const rgb = typeof value === "string" ? parseHex(value) : null;
+  return rgb ? toHex(rgb) : undefined;
+}
+
+export function normalizePaletteColors(value: unknown): string[] {
+  const colors: string[] = [];
+  if (!Array.isArray(value)) return colors;
+  for (const item of value) {
+    const color = hex(item);
+    if (color) colors.push(color);
+    if (colors.length === MAX_PALETTE_COLORS) break;
+  }
+  return colors;
+}
+
+function normalizeMutedColors(value: unknown, palette?: readonly string[]): string[] {
+  if (!Array.isArray(value)) return [];
+  const allowed = palette && new Set(palette);
+  const muted = new Set<string>();
+  for (const item of value) {
+    const color = hex(item);
+    if (color && (!allowed || allowed.has(color))) muted.add(color);
+    if (muted.size === MAX_PALETTE_COLORS) break;
+  }
+  return [...muted];
+}
+
+export function togglePaletteMute(muted: readonly string[], palette: readonly string[], color: string): string[] {
+  const current = normalizeMutedColors(muted, palette);
+  return current.includes(color) ? current.filter((entry) => entry !== color) : [...current, color];
+}
+
+function normalizeLevels(value: unknown): Levels {
+  const levels = isRecord(value) ? value : {};
+  const inBlack = bounded(levels.inBlack, 0, 253, DEFAULT_LEVELS.inBlack);
+  return {
+    inBlack,
+    inWhite: bounded(levels.inWhite, inBlack + 2, 255, DEFAULT_LEVELS.inWhite),
+    gamma: bounded(levels.gamma, 0.1, 9.99, DEFAULT_LEVELS.gamma, false),
+    outBlack: bounded(levels.outBlack, 0, 255, DEFAULT_LEVELS.outBlack),
+    outWhite: bounded(levels.outWhite, 0, 255, DEFAULT_LEVELS.outWhite),
+  };
+}
+
+/** Repairs persisted, imported or bridged settings before the panel or render engine uses them. */
+export function normalizeSettings(value: unknown): DitherSettings {
+  const s = isRecord(value) ? value : {};
+  const d = DEFAULT_SETTINGS;
+  const customColors = normalizePaletteColors(s.customColors);
+  const paletteId = oneOf(s.paletteId, PALETTE_IDS, d.paletteId);
+  return {
+    algorithm: oneOf(s.algorithm, ALGORITHM_IDS, d.algorithm),
+    strength: bounded(s.strength, 0, 100, d.strength),
+    serpentine: bool(s.serpentine, d.serpentine),
+    scale: bounded(s.scale, 2, 64, d.scale),
+    angle: bounded(s.angle, -360, 360, d.angle, false),
+    mode: oneOf<ColorMode>(s.mode, ["mono", "tone", "indexed", "rgb"], d.mode),
+    steps: bounded(s.steps, 2, 16, d.steps),
+    dark: hex(s.dark) ?? d.dark,
+    light: hex(s.light) ?? d.light,
+    paletteId: paletteId === "custom" && !customColors.length ? d.paletteId : paletteId,
+    autoColors: bounded(s.autoColors, 2, MAX_AUTO_COLORS, d.autoColors),
+    customColors,
+    muted: normalizeMutedColors(s.muted, paletteId === "custom" && customColors.length ? customColors : undefined),
+    rgbLevels: bounded(s.rgbLevels, 2, 8, d.rgbLevels),
+    pixelSize: bounded(s.pixelSize, 1, 32, d.pixelSize),
+    dpi: oneOf(s.dpi, PRINT_RESOLUTIONS, 0),
+    blur: bounded(s.blur, 0, 20, d.blur),
+    sharpen: bounded(s.sharpen, 0, 200, d.sharpen),
+    denoise: bounded(s.denoise, 0, 100, d.denoise),
+    levels: normalizeLevels(s.levels),
+    invert: bool(s.invert, d.invert),
+    edge: oneOf<EdgeStyle>(s.edge, ["crisp", "soft", "rounded"], d.edge),
+    bleed: bounded(s.bleed, -100, 100, d.bleed),
+    alphaThreshold: bounded(s.alphaThreshold, 0, 255, d.alphaThreshold),
+    seed: bounded(s.seed, 0, 0xffffffff, d.seed),
+  };
+}
+
+export function outputRestriction(source: Source, output: Output, batch = false): string | undefined {
+  if (source === "merged" && (output === "replace" || output === "mask")) return "Requires an active layer";
+  if (batch && output === "png") return "Choose another output for batch";
+}
+
+function checkPresetCount(count: number): void {
+  if (count > MAX_PRESETS) throw new Error(`Ditherkit supports up to ${MAX_PRESETS} user presets.`);
+}
+
+export function checkPresetLibrary(presets: readonly Preset[]): void {
+  checkPresetCount(presets.length);
+  if (new TextEncoder().encode(JSON.stringify(presets)).byteLength > MAX_PRESET_LIBRARY_BYTES) {
+    throw new Error("Ditherkit's preset library limit is 1 MiB. Keep fewer presets and try again.");
+  }
+}
+
+function normalizeUserPresets(value: unknown[]): { presets: Preset[]; skipped: number } {
+  checkPresetCount(value.length);
+  const presets: Preset[] = [];
+  let skipped = 0;
+  for (const item of value) {
+    const name = isRecord(item) && typeof item.name === "string" ? item.name.trim() : "";
+    if (!name || !isRecord(item) || !isRecord(item.settings)) {
+      skipped++;
+      continue;
+    }
+    presets.push({ name, settings: normalizeSettings(item.settings) });
+  }
+  checkPresetLibrary(presets);
+  return { presets, skipped };
+}
+
+export function renameUserPresets(presets: readonly Preset[], names: readonly string[]): Preset[] {
+  if (names.length !== presets.length) throw new Error("The preset list changed. Reopen Manage Presets and try again.");
+  const renamed = new Set<string>();
+  const kept = presets.flatMap((preset, index) => {
+    if (names[index] === "") return [];
+    const name = names[index].trim() || preset.name;
+    if (name !== preset.name) renamed.add(name);
+    return [{ ...preset, name }];
+  });
+  const used = new Set<string>();
+  for (const { name } of kept) {
+    if (renamed.has(name) && used.has(name)) throw new Error(`A preset already uses the name “${name}”. Choose another name.`);
+    used.add(name);
+  }
+  return kept;
+}
+
+export function mergeUserPresets(current: readonly Preset[], incoming: readonly Preset[]): Preset[] {
+  const names = new Set(incoming.map(({ name }) => name));
+  const replaced = new Set<string>();
+  const retained = current.filter(({ name }) => {
+    if (!names.has(name)) return true;
+    if (replaced.has(name)) throw new Error(`More than one existing preset is named “${name}”. Rename them before replacing one.`);
+    replaced.add(name);
+    return false;
+  });
+  return [...retained, ...incoming];
+}
+
+export function normalizePrefs(value: unknown): Prefs {
+  if (!isRecord(value)) throw new Error("Saved preferences must be an object.");
+  const open = isRecord(value.open) ? value.open : {};
+  const settings = normalizeSettings(value.settings);
+  const source = oneOf<Source>(value.source, ["layer", "merged"], DEFAULT_PREFS.source);
+  const output = oneOf(value.output, OUTPUT_IDS, DEFAULT_PREFS.output);
+  return {
+    appearance: oneOf<Prefs["appearance"]>(value.appearance, ["workbench", "photoshop"], DEFAULT_PREFS.appearance),
+    checkBeforeDither: bool(value.checkBeforeDither, DEFAULT_PREFS.checkBeforeDither),
+    source,
+    output: outputRestriction(source, output) ? DEFAULT_PREFS.output : output,
+    family: oneOf(value.family, FAMILY_IDS, algorithmInfo(settings.algorithm).family),
+    open: Object.fromEntries(Object.entries(DEFAULT_PREFS.open).map(([key, initial]) => [key, bool(open[key], initial)])),
+    settings,
+    presets: Array.isArray(value.presets) ? normalizeUserPresets(value.presets).presets : [],
+  };
+}
+
+export function parsePresetFile(text: string): { presets: Preset[]; skipped: number } {
+  const value: unknown = JSON.parse(text);
+  if (!isRecord(value) || !Array.isArray(value.presets) || (value.ditherkitPresets !== undefined && value.ditherkitPresets !== 1)) {
+    throw new Error("This isn't a supported Ditherkit preset file.");
+  }
+  const result = normalizeUserPresets(value.presets);
+  if (!result.presets.length) throw new Error("No valid presets found.");
+  return result;
+}
 
 /** Colors of the selected palette before muting, as hex. Auto palettes come from the image, so they're passed in. */
 export function paletteHex(s: DitherSettings, auto: string[] | null): string[] {

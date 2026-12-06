@@ -38,22 +38,33 @@ export function parseAse(buf: ArrayBuffer): RGB[] {
   const blocks = v.getUint32(8);
   const out: RGB[] = [];
   let p = 12;
-  for (let b = 0; b < blocks && p + 6 <= v.byteLength; b++) {
+  if (blocks > Math.floor((v.byteLength - p) / 6)) throw new Error("Truncated ASE block headers.");
+  for (let b = 0; b < blocks; b++) {
+    if (p + 6 > v.byteLength) throw new Error("Truncated ASE block header.");
     const type = v.getUint16(p);
     const len = v.getUint32(p + 2);
     const start = p + 6;
-    if (type === 0x0001) {
-      const nameLen = v.getUint16(start);
-      let q = start + 2 + nameLen * 2;
-      const model = String.fromCharCode(v.getUint8(q), v.getUint8(q + 1), v.getUint8(q + 2), v.getUint8(q + 3)).trim();
-      q += 4;
-      const f = (i: number) => v.getFloat32(q + i * 4);
-      if (model === "RGB") out.push([clamp(f(0) * 255), clamp(f(1) * 255), clamp(f(2) * 255)]);
-      else if (model === "CMYK") out.push(cmykToRgb(f(0), f(1), f(2), f(3)));
-      else if (model === "LAB") out.push(labToRgb(f(0) * 100, f(1), f(2)));
-      else if (model === "Gray") out.push([clamp(f(0) * 255), clamp(f(0) * 255), clamp(f(0) * 255)]);
-    }
-    p = start + len;
+    const end = start + len;
+    if (end > v.byteLength) throw new Error("Truncated ASE block.");
+    p = end;
+    if (type !== 0x0001) continue;
+
+    if (start + 2 > end) throw new Error("Truncated ASE swatch name length.");
+    const nameLen = v.getUint16(start);
+    const q = start + 2 + nameLen * 2;
+    if (q + 6 > end) throw new Error("Truncated ASE swatch name or model.");
+    const model = String.fromCharCode(v.getUint8(q), v.getUint8(q + 1), v.getUint8(q + 2), v.getUint8(q + 3)).trim();
+    const channels = model === "RGB" || model === "LAB" ? 3 : model === "CMYK" ? 4 : model === "Gray" ? 1 : 0;
+    if (q + 4 + channels * 4 + 2 > end) throw new Error("Truncated ASE swatch values.");
+    const f = (i: number) => {
+      const value = v.getFloat32(q + 4 + i * 4);
+      if (!Number.isFinite(value)) throw new Error("Non-finite ASE swatch value.");
+      return value;
+    };
+    if (model === "RGB") out.push([clamp(f(0) * 255), clamp(f(1) * 255), clamp(f(2) * 255)]);
+    else if (model === "CMYK") out.push(cmykToRgb(f(0), f(1), f(2), f(3)));
+    else if (model === "LAB") out.push(labToRgb(f(0) * 100, f(1), f(2)));
+    else if (model === "Gray") { const g = clamp(f(0) * 255); out.push([g, g, g]); }
   }
   return out;
 }
@@ -61,28 +72,39 @@ export function parseAse(buf: ArrayBuffer): RGB[] {
 /** Photoshop color swatches (.aco), version 1 or 2: RGB, CMYK, Lab and grayscale entries. */
 export function parseAco(buf: ArrayBuffer): RGB[] {
   const v = new DataView(buf);
-  const read = (offset: number, withNames: boolean) => {
-    const count = v.getUint16(offset + 2);
-    const out: RGB[] = [];
-    let p = offset + 4;
-    for (let i = 0; i < count && p + 10 <= v.byteLength; i++) {
-      const space = v.getUint16(p);
-      const w: [number, number, number, number] = [v.getUint16(p + 2), v.getUint16(p + 4), v.getUint16(p + 6), v.getUint16(p + 8)];
-      p += 10;
-      if (withNames) { const len = v.getUint32(p); p += 4 + len * 2; }
-      if (space === 0) out.push([w[0] >> 8, w[1] >> 8, w[2] >> 8]);
-      else if (space === 2) out.push(cmykToRgb(1 - w[0] / 65535, 1 - w[1] / 65535, 1 - w[2] / 65535, 1 - w[3] / 65535));
-      else if (space === 7) out.push(labToRgb(w[0] / 100, v.getInt16(p - 6) / 100, v.getInt16(p - 4) / 100));
-      else if (space === 8) { const g = clamp(255 - w[0] / 10000 * 255); out.push([g, g, g]); }
+  const read = (offset: number, expectedVersion?: 2) => {
+    if (offset + 4 > v.byteLength) throw new Error("Truncated ACO section header.");
+    const version = v.getUint16(offset);
+    if ((version !== 1 && version !== 2) || (expectedVersion && version !== expectedVersion)) {
+      throw new Error("Unsupported ACO section version.");
     }
-    return { out, end: p };
+    const count = v.getUint16(offset + 2);
+    let p = offset + 4;
+    const recordMin = version === 2 ? 14 : 10;
+    if (p + count * recordMin > v.byteLength) throw new Error("Truncated ACO swatches.");
+    const out: RGB[] = [];
+    for (let i = 0; i < count; i++) {
+      if (p + recordMin > v.byteLength) throw new Error("Truncated ACO swatch.");
+      const space = v.getUint16(p);
+      const w0 = v.getUint16(p + 2), w1 = v.getUint16(p + 4);
+      const w2 = v.getUint16(p + 6), w3 = v.getUint16(p + 8);
+      if (space === 0) out.push([w0 >> 8, w1 >> 8, w2 >> 8]);
+      else if (space === 2) out.push(cmykToRgb(1 - w0 / 65535, 1 - w1 / 65535, 1 - w2 / 65535, 1 - w3 / 65535));
+      else if (space === 7) out.push(labToRgb(w0 / 100, v.getInt16(p + 4) / 100, v.getInt16(p + 6) / 100));
+      else if (space === 8) { const g = clamp(255 - w0 / 10000 * 255); out.push([g, g, g]); }
+      p += 10;
+      if (version === 2) {
+        const len = v.getUint32(p);
+        p += 4 + len * 2;
+        if (p > v.byteLength) throw new Error("Truncated ACO swatch name.");
+      }
+    }
+    return { colors: out, end: p, version };
   };
-  if (v.byteLength < 4) throw new Error("Not a Photoshop swatches file.");
-  const v1 = read(0, false);
-  if (v1.end + 4 <= v.byteLength && v.getUint16(v1.end) === 2) {
-    try { return read(v1.end, true).out; } catch { /* fall back to version 1 */ }
-  }
-  return v1.out;
+  const first = read(0);
+  const last = first.version === 1 && first.end < v.byteLength ? read(first.end, 2) : first;
+  if (last.end !== v.byteLength) throw new Error("Unexpected data after ACO swatches.");
+  return last.colors;
 }
 
 /** Picks a parser from the file name. */

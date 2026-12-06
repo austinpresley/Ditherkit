@@ -8,7 +8,6 @@
     "harness": "vite --config vite.harness.config.ts"
   },
   "dependencies": {
-    "comlink": "^4.4.2",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "@andreihuyoa/workbench": "workspace:*"
@@ -23,5 +22,5 @@
     "vite": "^6.3.5",
     "@andreihuyoa/dither-engine": "workspace:*"
   },
-  "version": "1.0.0"
+  "version": "1.0.1"
 }
