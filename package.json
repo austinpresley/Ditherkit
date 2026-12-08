@@ -1,11 +1,11 @@
 {
-  "name": "rea-photoshop-plugins",
+  "name": "ditherkit-workspace",
   "private": true,
-  "description": "Free Photoshop plugins by Andrei Huyo-a, starting with Ditherkit",
+  "description": "Ditherkit, a free Photoshop plugin for dithering, halftones, and bitmap effects",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/andreihuyoa/rea-photoshop-plugins.git"
+    "url": "https://github.com/austinpresley/Ditherkit.git"
   },
   "packageManager": "pnpm@12.11.2",
   "engines": {

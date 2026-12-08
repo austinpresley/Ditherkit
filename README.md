@@ -23,4 +23,4 @@ Find the installer in `ditherkit/ccx/`. For development commands, see the [plugi
 
 ## License
 
-Ditherkit was created by Andrei Huyo-a and is available under the [MIT license](LICENSE).
+Andrei Huyo-a created Ditherkit as part of [rea-photoshop-plugins](https://github.com/andreihuyoa/rea-photoshop-plugins). Ditherkit is available under the [MIT license](LICENSE).
